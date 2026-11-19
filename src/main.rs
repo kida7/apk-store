@@ -832,28 +832,32 @@ impl App {
 
     fn draw_header(&self, ui: &mut Ui) {
         let w = ui.w();
+        let header_h = if ui.is_brick { ui.px(68) } else { ui.px(64) };
 
-        look::round(ui, 0, 0, w, ui.px(64), 0, COLOR_SURFACE, 1.0);
-        look::line_h(ui, 0, ui.px(64), w, COLOR_RAISED);
+        look::round(ui, 0, 0, w, header_h, 0, COLOR_SURFACE, 1.0);
+        look::line_h(ui, 0, header_h, w, COLOR_RAISED);
 
         // Logo text
-        ui.text(ui.px(20), ui.px(18), "APKVision", 24, COLOR_ACCENT);
-        ui.text(ui.px(135), ui.px(21), "Store", 21, COLOR_TEXT);
+        let logo_sz = if ui.is_brick { 25 } else { 24 };
+        ui.text(ui.px(20), ui.px(18), "APKVision", logo_sz, COLOR_ACCENT);
+        ui.text(if ui.is_brick { ui.px(144) } else { ui.px(135) }, ui.px(20), "Store", if ui.is_brick { 22 } else { 21 }, COLOR_TEXT);
 
         // Category Tabs
-        let mut tab_x = ui.px(205);
+        let mut tab_x = if ui.is_brick { ui.px(220) } else { ui.px(205) };
+        let tab_font = if ui.is_brick { 20 } else { 18 };
+        let tab_h = if ui.is_brick { ui.px(38) } else { ui.px(36) };
+
         for tab in TABS {
             let is_sel = *tab == self.tab;
-            let tw = ui.measure(tab.label(), 18) + ui.px(16);
+            let tw = ui.measure(tab.label(), tab_font) + ui.px(16);
             let tab_y = ui.px(14);
-            let tab_h = ui.px(36);
 
             if is_sel {
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), COLOR_ACCENT, 1.0);
-                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), 18, COLOR_INK);
+                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), tab_font, COLOR_INK);
             } else {
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), COLOR_RAISED, 0.6);
-                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), 18, COLOR_DIM);
+                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), tab_font, COLOR_DIM);
             }
             tab_x += tw + ui.px(6);
         }
@@ -861,16 +865,16 @@ impl App {
         // Search query indicator on right
         if !self.search_query.is_empty() && self.tab == CategoryTab::Search {
             let q_str = format!("\"{}\"", self.search_query);
-            let qw = ui.measure(&q_str, 17) + ui.px(16);
+            let qw = ui.measure(&q_str, 18) + ui.px(16);
             let qx = w - qw - ui.px(16);
-            look::round(ui, qx, ui.px(16), qw, ui.px(32), ui.px(6), COLOR_RAISED, 0.9);
-            ui.text(qx + ui.px(8), ui.px(21), &q_str, 17, COLOR_YELLOW);
+            look::round(ui, qx, ui.px(14), qw, tab_h, ui.px(6), COLOR_RAISED, 0.9);
+            ui.text(qx + ui.px(8), ui.px(20), &q_str, 18, COLOR_YELLOW);
         }
     }
 
     fn draw_catalog_grid(&self, ui: &mut Ui) {
         let (w, h) = (ui.w(), ui.h());
-        let top_y = ui.px(74);
+        let top_y = if ui.is_brick { ui.px(78) } else { ui.px(74) };
         let bottom_y = h - ui.px(54);
 
         if self.loading {
@@ -889,13 +893,18 @@ impl App {
         }
 
         let margin_x = ui.px(24);
-        // Adaptive column count: 2 columns on Smart Pro (1280) and Brick (1024)
-        let is_wide = w >= 980;
-        let cols = if is_wide { 2 } else { 1 };
+        // Adaptive layout: 1 column on TrimUI Brick Pro (1024x768 4:3) with large readable cards
+        // 2 columns on TrimUI Smart Pro (1280x720 16:9)
+        let cols = if ui.is_brick { 1 } else { 2 };
         let gap_x = ui.px(14);
         let col_w = (w - margin_x * 2 - (cols - 1) * gap_x) / cols;
-        let card_h = ui.px(98);
-        let gap_y = ui.px(10);
+        let card_h = if ui.is_brick { ui.px(114) } else { ui.px(98) };
+        let gap_y = if ui.is_brick { ui.px(12) } else { ui.px(10) };
+
+        let title_font = if ui.is_brick { 26 } else { 21 };
+        let ver_font = if ui.is_brick { 21 } else { 17 };
+        let ed_font = if ui.is_brick { 18 } else { 15 };
+        let icon_sz = if ui.is_brick { ui.px(80) } else { ui.px(72) };
 
         let start_row = self.scroll_offset;
         let rows_to_draw = ((bottom_y - top_y) / (card_h + gap_y)).max(1) as usize;
@@ -925,8 +934,7 @@ impl App {
 
                 // App Icon / Thumbnail
                 let icon_x = cx + ui.px(12);
-                let icon_y = cy + ui.px(13);
-                let icon_sz = ui.px(72);
+                let icon_y = cy + (card_h - icon_sz) / 2;
 
                 let mut drawn_icon = false;
                 if let Some(u) = &item.icon_url {
@@ -936,7 +944,6 @@ impl App {
                     }
                 }
                 if !drawn_icon {
-                    // Sleek fallback initial plate
                     let initial = item.title.chars().next().unwrap_or('A').to_uppercase().to_string();
                     look::round(ui, icon_x, icon_y, icon_sz, icon_sz, ui.px(8), COLOR_SURFACE, 1.0);
                     look::outline(ui, icon_x, icon_y, icon_sz, icon_sz, ui.px(8), ui.px(1), COLOR_ACCENT, 0.5);
@@ -944,25 +951,26 @@ impl App {
                 }
 
                 // Text body next to icon
-                let text_x = icon_x + icon_sz + ui.px(14);
-                let text_w = col_w - icon_sz - ui.px(38);
+                let text_x = icon_x + icon_sz + ui.px(16);
+                let text_w = col_w - icon_sz - ui.px(42);
 
-                let title_clipped = clip_text(ui, &item.title, 21, text_w);
+                let title_clipped = clip_text(ui, &item.title, title_font, text_w);
                 let title_c = if is_sel { COLOR_ACCENT } else { COLOR_TEXT };
-                ui.text(text_x, cy + ui.px(14), &title_clipped, 21, title_c);
+                ui.text(text_x, cy + ui.px(16), &title_clipped, title_font, title_c);
 
                 let ver_txt = if item.version.is_empty() { "Phiên bản mới nhất" } else { &item.version };
-                let ver_clipped = clip_text(ui, ver_txt, 17, text_w - ui.px(70));
-                ui.text(text_x, cy + ui.px(48), &ver_clipped, 17, COLOR_DIM);
+                let ver_clipped = clip_text(ui, ver_txt, ver_font, text_w - ui.px(90));
+                ui.text(text_x, cy + card_h - ui.px(42), &ver_clipped, ver_font, COLOR_DIM);
 
                 // Edition badge
                 if !item.edition.is_empty() {
-                    let ew = ui.measure(&item.edition, 15) + ui.px(14);
+                    let ew = ui.measure(&item.edition, ed_font) + ui.px(16);
                     let ex = cx + col_w - ew - ui.px(14);
-                    let ey = cy + ui.px(48);
-                    look::round(ui, ex, ey, ew, ui.px(22), ui.px(4), COLOR_SURFACE, 1.0);
-                    look::outline(ui, ex, ey, ew, ui.px(22), ui.px(4), ui.px(1), COLOR_GREEN, 0.8);
-                    ui.text_center(ex + ew / 2, ey + ui.px(3), &item.edition, 15, COLOR_GREEN);
+                    let ey = cy + card_h - ui.px(44);
+                    let badge_h = if ui.is_brick { ui.px(28) } else { ui.px(24) };
+                    look::round(ui, ex, ey, ew, badge_h, ui.px(4), COLOR_SURFACE, 1.0);
+                    look::outline(ui, ex, ey, ew, badge_h, ui.px(4), ui.px(1), COLOR_GREEN, 0.8);
+                    ui.text_center(ex + ew / 2, ey + ui.px(4), &item.edition, ed_font, COLOR_GREEN);
                 }
             }
         }
@@ -1036,13 +1044,19 @@ impl App {
         }
 
         // Title & metadata
+        let title_font = if ui.is_brick { 28 } else { 24 };
+        let sub_font = if ui.is_brick { 20 } else { 18 };
         let info_x = icon_x + icon_sz + ui.px(16);
-        let title_clipped = clip_text(ui, &item.title, 24, card_w - icon_sz - ui.px(48));
-        ui.text(info_x, top_y + ui.px(14), &title_clipped, 24, COLOR_ACCENT);
+        let title_clipped = clip_text(ui, &item.title, title_font, card_w - icon_sz - ui.px(48));
+        ui.text(info_x, top_y + ui.px(14), &title_clipped, title_font, COLOR_ACCENT);
 
-        let dev_str = detail.map(|d| d.developer.as_str()).unwrap_or("High Moon / APKVision");
-        let sub = format!("{}  •  {}  •  {}", item.edition, if item.version.is_empty() { "Latest" } else { &item.version }, dev_str);
-        ui.text(info_x, top_y + ui.px(48), &clip_text(ui, &sub, 18, card_w - icon_sz - ui.px(48)), 18, COLOR_DIM);
+        let dev_str = detail
+            .map(|d| if d.developer.is_empty() { "High Moon / APKVision" } else { d.developer.as_str() })
+            .unwrap_or("High Moon / APKVision");
+        let edition_str = if item.edition.is_empty() { "Full Edition" } else { item.edition.as_str() };
+        let ver_str = if item.version.is_empty() { "Latest" } else { item.version.as_str() };
+        let sub = format!("{}  •  {}  •  {}", edition_str, ver_str, dev_str);
+        ui.text(info_x, top_y + ui.px(54), &clip_text(ui, &sub, sub_font, card_w - icon_sz - ui.px(48)), sub_font, COLOR_DIM);
 
         if loading {
             ui.text_center(w / 2, top_y + ui.px(220), "Đang tải thông tin chi tiết & hình ảnh...", 22, COLOR_TEXT);
@@ -1055,13 +1069,15 @@ impl App {
         };
 
         // Screenshots gallery row
-        let shots_y = top_y + top_card_h + ui.px(10);
-        let num_shots = d.screenshots.len().min(4);
+        let shots_y = top_y + top_card_h + ui.px(8);
+        let num_shots = if ui.is_brick { d.screenshots.len().min(3) } else { d.screenshots.len().min(4) };
 
         let (shot_w, shot_h) = if num_shots > 0 {
-            ui.text(margin_x, shots_y, "ẢNH CHỤP MÀN HÌNH (Nhấn [A] để xem phóng to):", 17, COLOR_TEXT);
+            let label_font = if ui.is_brick { 19 } else { 17 };
+            ui.text(margin_x, shots_y, "ẢNH CHỤP MÀN HÌNH (Nhấn [A] để xem phóng to):", label_font, COLOR_TEXT);
             let gap = ui.px(10);
-            let sw = ((card_w - gap * (num_shots as i32 - 1).max(0)) / num_shots as i32).min(ui.px(280));
+            let max_sw = if ui.is_brick { ui.px(316) } else { ui.px(280) };
+            let sw = ((card_w - gap * (num_shots as i32 - 1).max(0)) / num_shots as i32).min(max_sw);
             let sh = (sw * 9) / 16;
             let mut sx = margin_x;
             for s_idx in 0..num_shots {
@@ -1093,11 +1109,15 @@ impl App {
         };
 
         // Download options section
-        let opts_y = if num_shots > 0 { shots_y + shot_h + ui.px(36) } else { shots_y + ui.px(10) };
-        ui.text(margin_x, opts_y, "CÁC BẢN CÀI ĐẶT CÓ SẴN (Lưu vào /mnt/SDCARD/Data/apk):", 17, COLOR_TEXT);
+        let opts_y = if num_shots > 0 { shots_y + shot_h + ui.px(28) } else { shots_y + ui.px(10) };
+        let opts_hdr_font = if ui.is_brick { 20 } else { 17 };
+        ui.text(margin_x, opts_y, "CÁC BẢN CÀI ĐẶT CÓ SẴN (Lưu vào /mnt/SDCARD/Data/apk):", opts_hdr_font, COLOR_TEXT);
 
         let mut cur_y = opts_y + ui.px(24);
-        let opt_h = ui.px(48);
+        let opt_h = if ui.is_brick { ui.px(54) } else { ui.px(46) };
+        let opt_title_font = if ui.is_brick { 22 } else { 18 };
+        let opt_badge_font = if ui.is_brick { 18 } else { 15 };
+        let opt_size_font = if ui.is_brick { 22 } else { 17 };
 
         for (idx, opt) in d.options.iter().enumerate().take(3) {
             let is_sel = !focus_shots && idx == sel_option;
@@ -1112,31 +1132,68 @@ impl App {
             }
 
             // Kind badge
-            let kw = ui.measure(&opt.kind, 16) + ui.px(16);
-            look::round(ui, margin_x + ui.px(12), cur_y + ui.px(10), kw, ui.px(28), ui.px(6), COLOR_SURFACE, 1.0);
-            ui.text_center(margin_x + ui.px(12) + kw / 2, cur_y + ui.px(14), &opt.kind, 16, COLOR_ACCENT);
+            let kw = ui.measure(&opt.kind, opt_badge_font) + ui.px(16);
+            let badge_h = if ui.is_brick { ui.px(34) } else { ui.px(28) };
+            let badge_y = cur_y + (opt_h - badge_h) / 2;
+            look::round(ui, margin_x + ui.px(10), badge_y, kw, badge_h, ui.px(6), COLOR_SURFACE, 1.0);
+            ui.text_center(margin_x + ui.px(10) + kw / 2, badge_y + ui.px(4), &opt.kind, opt_badge_font, COLOR_ACCENT);
 
-            // Title
-            let opt_text = clip_text(ui, &opt.title, 18, card_w - kw - ui.px(160));
-            ui.text(margin_x + ui.px(20) + kw, cur_y + ui.px(14), &opt_text, 18, COLOR_TEXT);
+            // Clean Title without size duplication
+            let opt_text = clip_text(ui, &opt.title, opt_title_font, card_w - kw - ui.px(180));
+            ui.text(margin_x + ui.px(18) + kw, cur_y + (opt_h - opt_title_font) / 2 - ui.px(1), &opt_text, opt_title_font, COLOR_TEXT);
 
-            // Size badge
-            let sw = ui.measure(&opt.size, 17) + ui.px(18);
+            // Accurate Size badge
+            let sw = ui.measure(&opt.size, opt_size_font) + ui.px(18);
             let sx = margin_x + card_w - sw - ui.px(12);
-            look::round(ui, sx, cur_y + ui.px(10), sw, ui.px(28), ui.px(6), COLOR_SURFACE, 1.0);
-            ui.text_center(sx + sw / 2, cur_y + ui.px(14), &opt.size, 17, COLOR_YELLOW);
+            look::round(ui, sx, badge_y, sw, badge_h, ui.px(6), COLOR_SURFACE, 1.0);
+            ui.text_center(sx + sw / 2, badge_y + ui.px(4), &opt.size, opt_size_font, COLOR_YELLOW);
 
             cur_y += opt_h + ui.px(6);
         }
 
+        // Per-file installation guide or game description note box
+        let foot_y = h - ui.px(38);
+        let note_y = cur_y + ui.px(4);
+        if note_y + ui.px(40) < foot_y {
+            let note_box_h = foot_y - note_y - ui.px(6);
+            look::round(ui, margin_x, note_y, card_w, note_box_h, ui.px(8), COLOR_SURFACE, 0.9);
+            look::outline(ui, margin_x, note_y, card_w, note_box_h, ui.px(8), ui.px(1), COLOR_RAISED, 0.7);
+
+            let active_opt = d.options.get(sel_option);
+            let note_text = active_opt
+                .and_then(|o| o.note.as_deref())
+                .or(d.note.as_deref())
+                .unwrap_or(d.description.as_str());
+
+            let has_guide = active_opt.and_then(|o| o.note.as_deref()).is_some() || d.note.is_some();
+            let note_label = if has_guide {
+                "HƯỚNG DẪN CÀI ĐẶT / GHI CHÚ BẢN TẢI:"
+            } else {
+                "MÔ TẢ TRÒ CHƠI:"
+            };
+
+            let lbl_font = if ui.is_brick { 18 } else { 15 };
+            let body_font = if ui.is_brick { 20 } else { 16 };
+            ui.text(margin_x + ui.px(12), note_y + ui.px(7), note_label, lbl_font, COLOR_YELLOW);
+
+            let max_text_w = card_w - ui.px(24);
+            let max_lines = if note_box_h >= ui.px(68) { 2 } else { 1 };
+            let lines = wrap_text(ui, note_text, body_font, max_text_w, max_lines);
+            let mut line_y = note_y + ui.px(28);
+            for l in lines {
+                ui.text(margin_x + ui.px(12), line_y, &l, body_font, COLOR_TEXT);
+                line_y += ui.px(22);
+            }
+        }
+
         // Footer hint
-        let foot_y = h - ui.px(36);
+        let hint_font = if ui.is_brick { 18 } else { 16 };
         let hint_text = if focus_shots {
             "[D-pad Trái/Phải] Chọn ảnh   •   [A] Phóng to ảnh   •   [D-pad Xuống] Bản tải   •   [B] Quay lại"
         } else {
             "[D-pad Lên/Xuống] Chọn bản tải   •   [D-pad Lên] Lên xem ảnh   •   [A] Tải về   •   [B] Quay lại"
         };
-        ui.text(margin_x, foot_y, hint_text, 16, COLOR_DIM);
+        ui.text(margin_x, foot_y, hint_text, hint_font, COLOR_DIM);
     }
 
     fn draw_fullscreen_screenshot(&self, ui: &mut Ui, item: &AppItem, d: &AppDetail, img_idx: usize) {
@@ -1157,23 +1214,24 @@ impl App {
         }
 
         // Bottom control bar
-        let bar_h = ui.px(44);
+        let bar_h = if ui.is_brick { ui.px(48) } else { ui.px(44) };
         look::round(ui, 0, h - bar_h, w, bar_h, 0, COLOR_SURFACE, 1.0);
         look::line_h(ui, 0, h - bar_h, w, COLOR_RAISED);
 
+        let bar_font = if ui.is_brick { 20 } else { 18 };
         let title_str = format!("{} — Ảnh {}/{}", item.title, img_idx + 1, num_shots);
-        ui.text(ui.px(20), h - bar_h + ui.px(12), &title_str, 18, COLOR_ACCENT);
+        ui.text(ui.px(20), h - bar_h + ui.px(12), &title_str, bar_font, COLOR_ACCENT);
 
         let nav_hint = "[D-pad Trái/Phải] Đổi ảnh   •   [B / A] Đóng xem ảnh";
-        let nw = ui.measure(nav_hint, 18);
-        ui.text(w - nw - ui.px(20), h - bar_h + ui.px(12), nav_hint, 18, COLOR_DIM);
+        let nw = ui.measure(nav_hint, bar_font);
+        ui.text(w - nw - ui.px(20), h - bar_h + ui.px(12), nav_hint, bar_font, COLOR_DIM);
     }
 
     fn draw_confirm_modal(&self, ui: &mut Ui, item_title: &str, option_title: &str, file_name: &str, size_str: &str) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = ui.px(740).min(w - ui.px(40));
-        let mh = ui.px(380);
+        let mw = if ui.is_brick { ui.px(860).min(w - ui.px(32)) } else { ui.px(740).min(w - ui.px(40)) };
+        let mh = if ui.is_brick { ui.px(420) } else { ui.px(380) };
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
 
@@ -1181,34 +1239,40 @@ impl App {
         look::glow_round(ui, mx, my, mw, mh, ui.px(16), COLOR_ACCENT, 0.7);
         look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), COLOR_ACCENT, 1.0);
 
-        ui.text(mx + ui.px(36), my + ui.px(28), "XÁC NHẬN TẢI VỀ MÁY TRIMUI", 24, COLOR_ACCENT);
+        let title_font = if ui.is_brick { 26 } else { 24 };
+        let body_font = if ui.is_brick { 22 } else { 20 };
 
-        let app_line = format!("Ứng dụng: {}", clip_text(ui, item_title, 22, mw - ui.px(80)));
-        let opt_line = format!("Bản tải: {}", clip_text(ui, option_title, 20, mw - ui.px(80)));
+        ui.text(mx + ui.px(36), my + ui.px(28), "XÁC NHẬN TẢI VỀ MÁY TRIMUI", title_font, COLOR_ACCENT);
+
+        let app_line = format!("Ứng dụng: {}", clip_text(ui, item_title, body_font, mw - ui.px(80)));
+        let opt_line = format!("Bản tải: {}", clip_text(ui, option_title, body_font, mw - ui.px(80)));
         let fn_line = format!("Tên file: {}", file_name);
         let sz_line = format!("Dung lượng: {}", size_str);
         let path_line = format!("Lưu vào: /mnt/SDCARD/Data/apk/{}", file_name);
 
-        ui.text(mx + ui.px(36), my + ui.px(76), &app_line, 22, COLOR_TEXT);
-        ui.text(mx + ui.px(36), my + ui.px(114), &opt_line, 20, COLOR_DIM);
-        ui.text(mx + ui.px(36), my + ui.px(154), &fn_line, 20, COLOR_YELLOW);
-        ui.text(mx + ui.px(36), my + ui.px(194), &sz_line, 20, COLOR_GREEN);
-        ui.text(mx + ui.px(36), my + ui.px(234), &path_line, 19, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(76), &app_line, body_font, COLOR_TEXT);
+        ui.text(mx + ui.px(36), my + ui.px(116), &opt_line, body_font, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(156), &fn_line, body_font, COLOR_YELLOW);
+        ui.text(mx + ui.px(36), my + ui.px(196), &sz_line, body_font, COLOR_GREEN);
+        ui.text(mx + ui.px(36), my + ui.px(236), &path_line, body_font - 1, COLOR_DIM);
 
         // Action buttons
-        let btn_y = my + mh - ui.px(64);
-        look::round(ui, mx + ui.px(36), btn_y, ui.px(260), ui.px(42), ui.px(8), COLOR_GREEN, 1.0);
-        ui.text_center(mx + ui.px(36) + ui.px(130), btn_y + ui.px(10), "[A] BẮT ĐẦU TẢI", 20, COLOR_INK);
+        let btn_y = my + mh - ui.px(66);
+        let btn_h = if ui.is_brick { ui.px(46) } else { ui.px(42) };
+        let btn_font = if ui.is_brick { 22 } else { 20 };
 
-        look::round(ui, mx + mw - ui.px(236), btn_y, ui.px(200), ui.px(42), ui.px(8), COLOR_RAISED, 1.0);
-        ui.text_center(mx + mw - ui.px(236) + ui.px(100), btn_y + ui.px(10), "[B] HỦY BỎ", 20, COLOR_TEXT);
+        look::round(ui, mx + ui.px(36), btn_y, ui.px(260), btn_h, ui.px(8), COLOR_GREEN, 1.0);
+        ui.text_center(mx + ui.px(36) + ui.px(130), btn_y + ui.px(10), "[A] BẮT ĐẦU TẢI", btn_font, COLOR_INK);
+
+        look::round(ui, mx + mw - ui.px(236), btn_y, ui.px(200), btn_h, ui.px(8), COLOR_RAISED, 1.0);
+        ui.text_center(mx + mw - ui.px(236) + ui.px(100), btn_y + ui.px(10), "[B] HỦY BỎ", btn_font, COLOR_TEXT);
     }
 
     fn draw_downloading_modal(&self, ui: &mut Ui, item_title: &str, file_name: &str, p: &DownloadProgress) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = ui.px(780).min(w - ui.px(40));
-        let mh = ui.px(360);
+        let mw = if ui.is_brick { ui.px(860).min(w - ui.px(32)) } else { ui.px(780).min(w - ui.px(40)) };
+        let mh = if ui.is_brick { ui.px(390) } else { ui.px(360) };
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
 
@@ -1216,17 +1280,20 @@ impl App {
         look::glow_round(ui, mx, my, mw, mh, ui.px(16), COLOR_GREEN, 0.6);
         look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), COLOR_GREEN, 1.0);
 
-        ui.text(mx + ui.px(36), my + ui.px(32), "ĐANG TẢI VỀ /mnt/SDCARD/Data/apk...", 24, COLOR_GREEN);
+        let title_font = if ui.is_brick { 26 } else { 24 };
+        let body_font = if ui.is_brick { 22 } else { 20 };
 
-        let t_clip = clip_text(ui, item_title, 22, mw - ui.px(80));
-        ui.text(mx + ui.px(36), my + ui.px(76), &t_clip, 22, COLOR_TEXT);
-        ui.text(mx + ui.px(36), my + ui.px(112), file_name, 19, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(32), "ĐANG TẢI VỀ /mnt/SDCARD/Data/apk...", title_font, COLOR_GREEN);
+
+        let t_clip = clip_text(ui, item_title, body_font, mw - ui.px(80));
+        ui.text(mx + ui.px(36), my + ui.px(76), &t_clip, body_font, COLOR_TEXT);
+        ui.text(mx + ui.px(36), my + ui.px(112), file_name, body_font - 1, COLOR_DIM);
 
         // Progress Bar
         let pb_x = mx + ui.px(36);
         let pb_y = my + ui.px(156);
         let pb_w = mw - ui.px(72);
-        let pb_h = ui.px(26);
+        let pb_h = if ui.is_brick { ui.px(28) } else { ui.px(26) };
 
         look::round(ui, pb_x, pb_y, pb_w, pb_h, ui.px(6), COLOR_RAISED, 1.0);
 
@@ -1246,9 +1313,11 @@ impl App {
         } else {
             format!("{} đã tải   •   {}", dl_str, speed_str)
         };
-        ui.text(mx + ui.px(36), my + ui.px(198), &stats_str, 20, COLOR_YELLOW);
+        let stats_font = if ui.is_brick { 22 } else { 20 };
+        ui.text(mx + ui.px(36), my + ui.px(198), &stats_str, stats_font, COLOR_YELLOW);
 
-        ui.text_center(w / 2, my + mh - ui.px(42), "Nhấn [B] hoặc [MENU] để hủy tải về", 19, COLOR_DIM);
+        let cancel_font = if ui.is_brick { 20 } else { 19 };
+        ui.text_center(w / 2, my + mh - ui.px(42), "Nhấn [B] hoặc [MENU] để hủy tải về", cancel_font, COLOR_DIM);
     }
 
     fn draw_message_dialog(&self, ui: &mut Ui, title: &str, message: &str, is_error: bool) {
@@ -1319,6 +1388,29 @@ fn clip_text(ui: &Ui, s: &str, size: i32, max_w: i32) -> String {
         }
     }
     format!("{}...", out)
+}
+
+fn wrap_text(ui: &Ui, s: &str, size: i32, max_w: i32, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur_line = String::new();
+    for word in s.split_whitespace() {
+        let test = if cur_line.is_empty() { word.to_string() } else { format!("{} {}", cur_line, word) };
+        if ui.measure(&test, size) <= max_w {
+            cur_line = test;
+        } else {
+            if !cur_line.is_empty() {
+                lines.push(std::mem::take(&mut cur_line));
+                if lines.len() >= max_lines {
+                    break;
+                }
+            }
+            cur_line = word.to_string();
+        }
+    }
+    if !cur_line.is_empty() && lines.len() < max_lines {
+        lines.push(cur_line);
+    }
+    lines
 }
 
 fn url_encode(s: &str) -> String {
@@ -1448,7 +1540,8 @@ fn main() {
             version: "v3.7".into(),
             developer: "High Moon Studios".into(),
             category: "Android Port".into(),
-            description: "Unofficial port of Darkwatch for Android with touch controls.".into(),
+            description: "Darkwatch is a supernatural first-person shooter combining the Wild West with gothic horror and vampires.".into(),
+            note: Some("Installation Guide: 1. Download & install Darkwatch APK. 2. Extract Data archive to get .iso (~7.83 GB). 3. Tap IMPORTAR JOGO in launcher.".into()),
             icon_url: None,
             screenshots: vec![
                 "mock_shot_1".into(),
@@ -1458,10 +1551,11 @@ fn main() {
             ],
             options: vec![
                 DownloadOption {
-                    title: "Download APK · APKVision Server 1".into(),
+                    title: "Download APK v3.7 (Full)".into(),
                     kind: "APK".into(),
                     size: "51.91 MB".into(),
                     size_bytes: 54431662,
+                    note: Some("Bản cài đặt APK chính thức v3.7, tương thích ARM64 và phím ảo màn hình cảm ứng.".into()),
                     page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-apk/".into(),
                     direct_url: None,
                     filename: Some("Darkwatch-v3.7.apk".into()),
@@ -1471,6 +1565,7 @@ fn main() {
                     kind: "DATA/OBB".into(),
                     size: "7.83 GB".into(),
                     size_bytes: 8407421747,
+                    note: Some("Giải nén Darkwatch-Data.rar để lấy file .iso (~7.83 GB), mở game chọn IMPORTAR JOGO để nạp data.".into()),
                     page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-data/".into(),
                     direct_url: None,
                     filename: Some("Darkwatch-Data.rar".into()),
@@ -1480,6 +1575,7 @@ fn main() {
                     kind: "MOD APK".into(),
                     size: "12.4 MB".into(),
                     size_bytes: 13002342,
+                    note: Some("Bản vá bổ sung cấu hình tay cầm và tối ưu hóa nút bấm cho máy cầm tay Linux / TrimUI.".into()),
                     page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-mod/".into(),
                     direct_url: None,
                     filename: Some("Darkwatch-TouchFix.apk".into()),
@@ -1549,15 +1645,17 @@ fn main() {
             version: "v3.7".into(),
             developer: "High Moon Studios".into(),
             category: "Android Port".into(),
-            description: "Unofficial port of Darkwatch for Android with touch controls.".into(),
+            description: "Darkwatch is a supernatural first-person shooter combining the Wild West with gothic horror.".into(),
+            note: Some("Installation Guide: 1. Download Darkwatch APK. 2. Extract Data ISO (~7.83 GB). 3. Import in-app to play.".into()),
             icon_url: Some("darkwatch_icon".into()),
             screenshots: vec!["shot_1".into(), "shot_2".into(), "shot_3".into(), "shot_4".into()],
             options: vec![
                 DownloadOption {
-                    title: "Download APK · APKVision Server 1".into(),
+                    title: "Download APK v3.7 (Full)".into(),
                     kind: "APK".into(),
                     size: "51.91 MB".into(),
                     size_bytes: 54431662,
+                    note: Some("Bản cài đặt APK v3.7 hoàn chỉnh, tự động tối ưu hóa màn hình và cảm ứng.".into()),
                     page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-apk/".into(),
                     direct_url: None,
                     filename: Some("Darkwatch-Android-v3.7-full-apkvision.apk".into()),
@@ -1567,6 +1665,7 @@ fn main() {
                     kind: "DATA/OBB".into(),
                     size: "7.83 GB".into(),
                     size_bytes: 8407421747,
+                    note: Some("Tải file nén chứa bộ game ISO đầy đủ, giải nén và nạp trực tiếp qua nút IMPORTAR JOGO.".into()),
                     page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-data/".into(),
                     direct_url: None,
                     filename: Some("Darkwatch-Data.rar".into()),
@@ -1576,6 +1675,7 @@ fn main() {
                     kind: "MOD APK".into(),
                     size: "12.4 MB".into(),
                     size_bytes: 13002342,
+                    note: Some("Bản vá điều khiển tùy chỉnh, hỗ trợ cấu hình mapping gamepad TrimUI mượt mà.".into()),
                     page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-mod/".into(),
                     direct_url: None,
                     filename: Some("Darkwatch-TouchFix.apk".into()),

@@ -16,18 +16,28 @@ pub const WARN: Rgb = (240, 190, 80);
 pub const BAD: Rgb = (235, 70, 70);
 pub const OFF: Rgb = (95, 88, 100);
 
-pub struct Ui { pub screen: Screen, text: Text, pub s: f32, pub wide: bool }
+pub struct Ui {
+    pub screen: Screen,
+    text: Text,
+    pub s: f32,
+    pub wide: bool,
+    pub is_brick: bool,
+}
 
 impl Ui {
     pub fn new(screen: Screen) -> Result<Ui, String> {
         let text = Text::new(screen.channel_offsets())?;
         let (w, h) = (screen.width as f32, screen.height as f32);
-        let wide = w >= h * 1.25;
-        // Landscape screens scale the 1280x720 design to fit width & height cleanly.
-        // TrimUI Smart Pro (1280x720) -> s = 1.0
-        // TrimUI Brick (1024x768)     -> s = 1024/1280 = 0.80
-        let s = if wide { (w / 1280.0).min(h / 720.0) } else { (w / 720.0).min(h / 1280.0) };
-        Ok(Ui { screen, text, s, wide })
+        let aspect = w / h;
+        // TrimUI Brick / Brick Pro has 1024x768 resolution (4:3 aspect ratio, 3.2" screen, 400 DPI).
+        // TrimUI Smart Pro has 1280x720 resolution (16:9 aspect ratio, 4.96" screen, 296 DPI).
+        let is_brick = (w as i32 == 1024 && h as i32 == 768) || aspect < 1.5;
+        let wide = aspect >= 1.5;
+
+        // Brick Pro gets full 1.0 scale with dedicated responsive sizing (larger fonts & 1-column layout)
+        // so text is comfortably large and legible on its small 3.2" high-DPI display.
+        let s = if is_brick { 1.0 } else { (w / 1280.0).min(h / 720.0).max(0.8) };
+        Ok(Ui { screen, text, s, wide, is_brick })
     }
     pub fn w(&self) -> i32 { self.screen.width as i32 }
     pub fn h(&self) -> i32 { self.screen.height as i32 }

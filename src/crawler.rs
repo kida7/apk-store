@@ -18,6 +18,7 @@ pub struct DownloadOption {
     pub kind: String,
     pub size: String,
     pub size_bytes: u64,
+    pub note: Option<String>,
     pub page_url: String,
     pub direct_url: Option<String>,
     pub filename: Option<String>,
@@ -30,6 +31,7 @@ pub struct AppDetail {
     pub developer: String,
     pub category: String,
     pub description: String,
+    pub note: Option<String>,
     pub icon_url: Option<String>,
     pub screenshots: Vec<String>,
     pub options: Vec<DownloadOption>,
@@ -48,22 +50,34 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn parse_size_str(s: &str) -> Option<String> {
-    let cleaned = s.replace(',', ".");
+    let stripped = strip_tags(s);
+    let cleaned = stripped.replace(',', ".");
     let parts: Vec<&str> = cleaned.split_whitespace().collect();
     for (i, p) in parts.iter().enumerate() {
         let upper = p.to_uppercase();
-        if upper == "GB" || upper == "MB" || upper == "KB" {
-            if i > 0 {
-                let val = parts[i - 1].trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
-                if !val.is_empty() {
-                    return Some(format!("{} {}", val, upper));
-                }
-            }
+        let (unit, target_idx) = if upper == "GB" || upper == "MB" || upper == "KB" {
+            (upper.clone(), i.checked_sub(1))
         } else if upper.ends_with("GB") || upper.ends_with("MB") || upper.ends_with("KB") {
-            let unit = if upper.ends_with("GB") { "GB" } else if upper.ends_with("MB") { "MB" } else { "KB" };
-            let val = upper.trim_end_matches(unit).trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
-            if !val.is_empty() {
-                return Some(format!("{} {}", val, unit));
+            let u = upper[upper.len() - 2..].to_string();
+            (u, Some(i))
+        } else {
+            continue;
+        };
+
+        if let Some(t_idx) = target_idx {
+            if t_idx < parts.len() {
+                let token = parts[t_idx];
+                let raw_val = if t_idx == i {
+                    &token[..token.len() - 2]
+                } else {
+                    token
+                };
+                let val_str = raw_val.trim_matches(|c: char| !c.is_ascii_digit() && c != '.').trim_end_matches('.');
+                if let Ok(num) = val_str.parse::<f64>() {
+                    if num > 0.0 && num < 100_000.0 {
+                        return Some(format!("{} {}", val_str, unit));
+                    }
+                }
             }
         }
     }
@@ -86,7 +100,7 @@ pub fn parse_size_to_bytes(s: &str) -> u64 {
     0
 }
 
-/// Decode basic HTML entities into plain text
+/// Decode HTML entities and cleanly strip HTML tags, separating tag words with spaces
 pub fn decode_html_entities(s: &str) -> String {
     let mut out = s.to_string();
     let replacements = [
@@ -115,27 +129,43 @@ pub fn decode_html_entities(s: &str) -> String {
 }
 
 pub fn strip_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len() + 32);
     let mut in_tag = false;
     for c in s.chars() {
         if c == '<' {
             in_tag = true;
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
         } else if c == '>' {
             in_tag = false;
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
         } else if !in_tag {
             out.push(c);
         }
     }
-    out.trim().to_string()
+    // Remove any leftover tag text or escaped closures
+    let cleaned = out
+        .replace("</div>", " ")
+        .replace("<div>", " ")
+        .replace("</span>", " ")
+        .replace("<span>", " ")
+        .replace("</p>", " ")
+        .replace("<p>", " ");
+
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    words.join(" ")
 }
 
-fn extract_between<'a>(src: &'a str, start: &str, end: &str) -> Option<&'a str> {
+pub fn extract_between<'a>(src: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let s = src.find(start)? + start.len();
     let e = src[s..].find(end)? + s;
     Some(&src[s..e])
 }
 
-fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+pub fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     let pattern = format!("{}=\"", attr);
     if let Some(pos) = tag.find(&pattern) {
         let s = pos + pattern.len();
@@ -257,25 +287,35 @@ pub fn parse_catalog(html: &str) -> Vec<AppItem> {
 
 /// Parses an application detail page
 pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
-    // Title
+    // 1. Clean Title (strip any H1 tags)
     let title_raw = extract_between(html, "<h1", "</h1>")
         .and_then(|h| h.find('>').map(|idx| &h[idx + 1..]))
         .unwrap_or("");
     let title = decode_html_entities(title_raw);
 
-    // Version & Developer
-    let mut version = String::new();
+    // 2. Developer & Version from table appinfo
     let mut developer = String::new();
-    if let Some(v_block) = extract_between(html, "apk-post-details", "</div>") {
-        if let Some(v) = extract_between(v_block, "Version", "</li>") {
-            version = decode_html_entities(v);
+    if let Some(pos) = html.find("appinfo-developer") {
+        if let Some(td_block) = extract_between(&html[pos..], "<td>", "</td>") {
+            developer = decode_html_entities(td_block);
         }
-        if let Some(d) = extract_between(v_block, "Developer", "</li>") {
-            developer = decode_html_entities(d);
+    }
+    if developer.is_empty() {
+        if let Some(pos) = html.find("Developer") {
+            if let Some(td_block) = extract_between(&html[pos..], "<td>", "</td>") {
+                developer = decode_html_entities(td_block);
+            }
         }
     }
 
-    // Category
+    let mut version = String::new();
+    if let Some(pos) = html.find("Latest Version") {
+        if let Some(td_block) = extract_between(&html[pos..], "<td>", "</td>") {
+            version = decode_html_entities(td_block);
+        }
+    }
+
+    // 3. Category
     let category = if current_url.contains("/ports/") {
         "Android Port".to_string()
     } else if current_url.contains("/app/") {
@@ -284,10 +324,10 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         "Game".to_string()
     };
 
-    // Cover icon
+    // 4. Cover icon
     let mut icon_url = None;
-    if let Some(sec) = extract_between(html, "apk-download-hero__art", "</div>") {
-        if let Some(img_tag) = extract_between(sec, "<img", ">") {
+    if let Some(pos) = html.find("apk-download-hero__art") {
+        if let Some(img_tag) = extract_between(&html[pos..], "<img", ">") {
             icon_url = extract_attr(img_tag, "src").map(|s| s.to_string());
         }
     }
@@ -302,7 +342,7 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         }
     }
 
-    // Screenshots
+    // 5. Screenshots
     let mut screenshots = Vec::new();
     let mut cursor = 0;
     while let Some(rel) = html[cursor..].find("https://img.apkvision.") {
@@ -317,16 +357,39 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         cursor = pos + end.max(1);
     }
 
-    // Description snippet
+    // 6. Game Description snippet
     let mut description = String::new();
-    if let Some(desc_block) = extract_between(html, "id=\"apk-post-description\"", "</section>") {
-        let clean = decode_html_entities(desc_block);
-        let words: Vec<&str> = clean.split_whitespace().collect();
-        description = words.iter().take(60).cloned().collect::<Vec<&str>>().join(" ");
-        if words.len() > 60 { description.push_str("..."); }
+    if let Some(pos) = html.find("id=\"apk-post-description\"") {
+        if let Some(desc_block) = extract_between(&html[pos..], ">", "</div>") {
+            let clean = decode_html_entities(desc_block);
+            let words: Vec<&str> = clean.split_whitespace().collect();
+            description = words.iter().take(60).cloned().collect::<Vec<&str>>().join(" ");
+            if words.len() > 60 { description.push_str("..."); }
+        }
     }
 
-    // Download options
+    // 7. General download note / installation guide
+    let mut general_note = None;
+    if let Some(pos) = html.find("apk-download-notes__content") {
+        if let Some(note_block) = extract_between(&html[pos..], ">", "</div>") {
+            let clean = decode_html_entities(note_block);
+            if !clean.is_empty() {
+                general_note = Some(clean);
+            }
+        }
+    }
+    if general_note.is_none() {
+        if let Some(pos) = html.find("apk-download-note-content") {
+            if let Some(note_block) = extract_between(&html[pos..], ">", "</div>") {
+                let clean = decode_html_entities(note_block);
+                if !clean.is_empty() {
+                    general_note = Some(clean);
+                }
+            }
+        }
+    }
+
+    // 8. Download options list
     let mut options = Vec::new();
     let mut cursor = 0;
     while let Some(rel_pos) = html[cursor..].find("/download/") {
@@ -347,27 +410,70 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         if !href.contains("/download/") { continue; }
         if options.iter().any(|o: &DownloadOption| o.page_url == href) { continue; }
 
-        let clean_text = decode_html_entities(link_html);
-        let text_lower = clean_text.to_lowercase();
-
-        let kind = if text_lower.contains("mod") {
-            "MOD APK".to_string()
-        } else if text_lower.contains("obb") || text_lower.contains("rar") || text_lower.contains("data") {
-            "DATA/OBB".to_string()
-        } else if text_lower.contains("xapk") {
-            "XAPK".to_string()
+        // Clean Kind badge
+        let kind = if let Some(type_span) = extract_between(link_html, "class=\"fdl-btn-type\">", "<") {
+            let k = decode_html_entities(type_span);
+            if k.eq_ignore_ascii_case("rar") || k.eq_ignore_ascii_case("zip") {
+                "DATA/OBB".to_string()
+            } else {
+                k
+            }
         } else {
-            "APK".to_string()
+            let text_lower = link_html.to_lowercase();
+            if text_lower.contains("mod") {
+                "MOD APK".to_string()
+            } else if text_lower.contains("obb") || text_lower.contains("rar") || text_lower.contains("data") || text_lower.contains("zip") {
+                "DATA/OBB".to_string()
+            } else if text_lower.contains("xapk") {
+                "XAPK".to_string()
+            } else {
+                "APK".to_string()
+            }
         };
 
-        let size = parse_size_str(&clean_text).unwrap_or_else(|| "N/A".to_string());
+        // Clean Title: from the inner div of fdl-btn-title
+        let mut opt_title = if let Some(btn_title) = extract_between(link_html, "class=\"fdl-btn-title\"", "</div>") {
+            if let Some(inner) = extract_between(btn_title, "<div>", "</div>") {
+                decode_html_entities(inner)
+            } else {
+                decode_html_entities(btn_title)
+            }
+        } else {
+            decode_html_entities(link_html)
+        };
+
+        // Append Edition if available (e.g. Full, Unlocked)
+        if let Some(ed) = extract_between(link_html, "class=\"fdl-btn-edition\">", "<") {
+            let ed_clean = decode_html_entities(ed);
+            if !ed_clean.is_empty() && !opt_title.contains(&ed_clean) {
+                opt_title = format!("{} ({})", opt_title, ed_clean);
+            }
+        }
+
+        // Accurate Size extraction from link_html
+        let size = parse_size_str(link_html).unwrap_or_else(|| "N/A".to_string());
         let size_bytes = parse_size_to_bytes(&size);
 
+        // Check for section note preceding this button
+        let mut opt_note = general_note.clone();
+        if let Some(block_start) = html[..a_start].rfind("b-dwn-spoiler") {
+            if let Some(note_pos) = html[block_start..a_start].find("apk-download-notes__content") {
+                let note_abs = block_start + note_pos;
+                if let Some(nb) = extract_between(&html[note_abs..], ">", "</div>") {
+                    let clean = decode_html_entities(nb);
+                    if !clean.is_empty() {
+                        opt_note = Some(clean);
+                    }
+                }
+            }
+        }
+
         options.push(DownloadOption {
-            title: clean_text,
+            title: opt_title,
             kind,
             size,
             size_bytes,
+            note: opt_note,
             page_url: href,
             direct_url: None,
             filename: None,
@@ -380,6 +486,7 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         developer,
         category,
         description,
+        note: general_note,
         icon_url,
         screenshots,
         options,
@@ -400,6 +507,11 @@ pub fn parse_direct_download(html: &str) -> Option<(String, String, Option<Strin
     let mut size_str = None;
     if let Some(meta) = extract_between(html, "apk-download-hero__meta", "</div>") {
         size_str = parse_size_str(meta);
+    }
+    if size_str.is_none() {
+        if let Some(facts) = extract_between(html, "class=\"apk-download-facts\"", "</dl>") {
+            size_str = parse_size_str(facts);
+        }
     }
     if size_str.is_none() {
         if let Some(btn_title) = extract_between(html, "fdl-btn-title", "</a>") {
@@ -451,4 +563,90 @@ pub fn parse_direct_download(html: &str) -> Option<(String, String, Option<Strin
     }
 
     Some((direct_url, filename, size_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_html_entities() {
+        assert_eq!(decode_html_entities("GTA: San Andreas &#8211; Definitive"), "GTA: San Andreas – Definitive");
+        assert_eq!(decode_html_entities("Fiddler&#8217;s Green"), "Fiddler's Green");
+        assert_eq!(decode_html_entities("&lt;b&gt;Test&lt;/b&gt;"), "Test");
+        assert_eq!(decode_html_entities("<div>Text</div>"), "Text");
+    }
+
+    #[test]
+    fn test_parse_darkwatch() {
+        if let Ok(html) = std::fs::read_to_string("/tmp/darkwatch.html") {
+            let detail = parse_detail(&html, "https://apkvision.org/games/action/darkwatch-135941/");
+            assert_eq!(detail.title, "Darkwatch APK");
+            assert_eq!(detail.developer, "High Moon Studios");
+            assert_eq!(detail.version, "v3.7");
+            assert!(detail.options.len() >= 2);
+            assert_eq!(detail.options[0].title, "Download APK v3.7 (Full)");
+            assert_eq!(detail.options[0].kind, "APK");
+            assert_eq!(detail.options[0].size, "51.91 MB");
+            assert_eq!(detail.options[0].size_bytes, 54431580);
+
+            assert_eq!(detail.options[1].title, "Download RAR v3.7");
+            assert_eq!(detail.options[1].kind, "DATA/OBB");
+            assert_eq!(detail.options[1].size, "4.65 GB");
+            assert_eq!(detail.options[1].size_bytes, 4992899481);
+
+            assert!(detail.note.is_some());
+            let note = detail.note.as_ref().unwrap();
+            assert!(note.contains("Installation Guide"));
+
+            // Verify no leftover HTML tags in any field
+            assert!(!detail.title.contains("</div>") && !detail.title.contains('<'));
+            assert!(!detail.developer.contains("</div>") && !detail.developer.contains('<'));
+            assert!(!detail.version.contains("</div>") && !detail.version.contains('<'));
+            assert!(!detail.description.contains("</div>") && !detail.description.contains('<'));
+            assert!(!note.contains("</div>") && !note.contains('<'));
+            for opt in &detail.options {
+                assert!(!opt.title.contains("</div>") && !opt.title.contains('<'));
+                assert!(!opt.size.contains("</div>") && !opt.size.contains('<'));
+                if let Some(n) = &opt.note {
+                    assert!(!n.contains("</div>") && !n.contains('<'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_lotd() {
+        if let Ok(html) = std::fs::read_to_string("/tmp/lotd.html") {
+            let detail = parse_detail(&html, "https://apkvision.org/games/action/land-of-the-dead-road-to-fiddlers-green-135943/");
+            assert_eq!(detail.title, "Land of the Dead Road to Fiddler's Green APK");
+            assert_eq!(detail.developer, "BrainBox Games");
+            assert_eq!(detail.version, "v1.0");
+            assert!(detail.options.len() >= 2);
+            assert_eq!(detail.options[0].title, "Download APK v1.0 (Full)");
+            assert_eq!(detail.options[0].kind, "APK");
+            assert_eq!(detail.options[0].size, "36.78 MB");
+            assert_eq!(detail.options[0].size_bytes, 38566625);
+
+            assert_eq!(detail.options[1].title, "Download ZIP v1.0");
+            assert_eq!(detail.options[1].kind, "DATA/OBB");
+            assert_eq!(detail.options[1].size, "807.03 MB");
+            assert_eq!(detail.options[1].size_bytes, 846232289);
+
+            assert!(!detail.title.contains("</div>") && !detail.title.contains('<'));
+            assert!(!detail.developer.contains("</div>") && !detail.developer.contains('<'));
+            assert!(!detail.version.contains("</div>") && !detail.version.contains('<'));
+            assert!(!detail.description.contains("</div>") && !detail.description.contains('<'));
+            if let Some(n) = &detail.note {
+                assert!(!n.contains("</div>") && !n.contains('<'));
+            }
+            for opt in &detail.options {
+                assert!(!opt.title.contains("</div>") && !opt.title.contains('<'));
+                assert!(!opt.size.contains("</div>") && !opt.size.contains('<'));
+                if let Some(n) = &opt.note {
+                    assert!(!n.contains("</div>") && !n.contains('<'));
+                }
+            }
+        }
+    }
 }
