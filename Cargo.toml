@@ -1,0 +1,20 @@
+[package]
+name = "apkvision-store"
+version = "1.0.0"
+edition = "2021"
+description = "APKVision Store client for TrimUI: browse, search, and download APKs directly to /mnt/SDCARD/Data/apk"
+
+[dependencies]
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+[[bin]]
+name = "apkvision-store"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

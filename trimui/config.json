@@ -1,0 +1,7 @@
+{
+  "label": "APKVision Store",
+  "icon": "icon.png",
+  "iconsel": "icon.png",
+  "launch": "launch.sh",
+  "description": "Browse, search and download Android APKs directly to /mnt/SDCARD/Data/apk for TrimUI."
+}
