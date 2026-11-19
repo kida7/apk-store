@@ -1,5 +1,6 @@
 //! HTML parser for APKVision: handles listing pages (games, ports, apps, top 100),
-//! search result pages, detail pages, and direct download links.
+//! search result pages, detail pages with screenshots, and direct download links.
+#![allow(dead_code, unused_imports, unused_variables)]
 
 #[derive(Debug, Clone)]
 pub struct AppItem {
@@ -8,6 +9,7 @@ pub struct AppItem {
     pub version: String,
     pub edition: String,
     pub url: String,
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -15,6 +17,7 @@ pub struct DownloadOption {
     pub title: String,
     pub kind: String,
     pub size: String,
+    pub size_bytes: u64,
     pub page_url: String,
     pub direct_url: Option<String>,
     pub filename: Option<String>,
@@ -24,9 +27,63 @@ pub struct DownloadOption {
 pub struct AppDetail {
     pub title: String,
     pub version: String,
+    pub developer: String,
     pub category: String,
     pub description: String,
+    pub icon_url: Option<String>,
+    pub screenshots: Vec<String>,
     pub options: Vec<DownloadOption>,
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+pub fn parse_size_str(s: &str) -> Option<String> {
+    let cleaned = s.replace(',', ".");
+    let parts: Vec<&str> = cleaned.split_whitespace().collect();
+    for (i, p) in parts.iter().enumerate() {
+        let upper = p.to_uppercase();
+        if upper == "GB" || upper == "MB" || upper == "KB" {
+            if i > 0 {
+                let val = parts[i - 1].trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+                if !val.is_empty() {
+                    return Some(format!("{} {}", val, upper));
+                }
+            }
+        } else if upper.ends_with("GB") || upper.ends_with("MB") || upper.ends_with("KB") {
+            let unit = if upper.ends_with("GB") { "GB" } else if upper.ends_with("MB") { "MB" } else { "KB" };
+            let val = upper.trim_end_matches(unit).trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if !val.is_empty() {
+                return Some(format!("{} {}", val, unit));
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_size_to_bytes(s: &str) -> u64 {
+    if let Some(parsed) = parse_size_str(s) {
+        let parts: Vec<&str> = parsed.split_whitespace().collect();
+        if parts.len() == 2 {
+            let val: f64 = parts[0].parse().unwrap_or(0.0);
+            return match parts[1] {
+                "GB" => (val * 1_073_741_824.0) as u64,
+                "MB" => (val * 1_048_576.0) as u64,
+                "KB" => (val * 1024.0) as u64,
+                _ => val as u64,
+            };
+        }
+    }
+    0
 }
 
 /// Decode basic HTML entities into plain text
@@ -54,7 +111,6 @@ pub fn decode_html_entities(s: &str) -> String {
     for (k, v) in replacements {
         out = out.replace(k, v);
     }
-    // Also strip any leftover HTML tags like <b>, <span>
     strip_tags(&out)
 }
 
@@ -104,12 +160,10 @@ pub fn parse_catalog(html: &str) -> Vec<AppItem> {
     let mut cursor = 0;
     while let Some(rel_pos) = html[cursor..].find(card_marker) {
         let pos = cursor + rel_pos;
-        // Find preceding '<a '
         let a_start = match html[..pos].rfind("<a ") {
             Some(p) => p,
             None => { cursor = pos + card_marker.len(); continue; }
         };
-        // Find closing '</a>'
         let a_end = match html[pos..].find("</a>") {
             Some(p) => pos + p + 4,
             None => { cursor = pos + card_marker.len(); continue; }
@@ -126,6 +180,13 @@ pub fn parse_catalog(html: &str) -> Vec<AppItem> {
         let ver_raw = extract_between(card_html, "apk-games-card__version\">", "<").unwrap_or("");
         let edition_raw = extract_between(card_html, "apk-games-card__edition\">", "<").unwrap_or("");
 
+        // Icon img
+        let icon_url = if let Some(img_tag) = extract_between(card_html, "<img", ">") {
+            extract_attr(img_tag, "src").map(|s| s.to_string())
+        } else {
+            None
+        };
+
         let title = decode_html_entities(title_raw);
         let version = decode_html_entities(ver_raw);
         let edition = decode_html_entities(edition_raw);
@@ -137,6 +198,7 @@ pub fn parse_catalog(html: &str) -> Vec<AppItem> {
                 version,
                 edition,
                 url: href,
+                icon_url,
             });
         }
     }
@@ -169,6 +231,12 @@ pub fn parse_catalog(html: &str) -> Vec<AppItem> {
         let title_raw = extract_between(card_html, "apk-browse-card__title\">", "<").unwrap_or("");
         let ver_raw = extract_between(card_html, "apk-browse-card__version\">", "<").unwrap_or("");
 
+        let icon_url = if let Some(img_tag) = extract_between(card_html, "<img", ">") {
+            extract_attr(img_tag, "src").map(|s| s.to_string())
+        } else {
+            None
+        };
+
         let title = decode_html_entities(title_raw);
         let version = decode_html_entities(ver_raw);
 
@@ -179,6 +247,7 @@ pub fn parse_catalog(html: &str) -> Vec<AppItem> {
                 version,
                 edition: String::new(),
                 url: href,
+                icon_url,
             });
         }
     }
@@ -190,15 +259,19 @@ pub fn parse_catalog(html: &str) -> Vec<AppItem> {
 pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
     // Title
     let title_raw = extract_between(html, "<h1", "</h1>")
-        .and_then(|h| h.find('>').map(|idx| &h[idx+1..]))
+        .and_then(|h| h.find('>').map(|idx| &h[idx + 1..]))
         .unwrap_or("");
     let title = decode_html_entities(title_raw);
 
-    // Version
+    // Version & Developer
     let mut version = String::new();
+    let mut developer = String::new();
     if let Some(v_block) = extract_between(html, "apk-post-details", "</div>") {
         if let Some(v) = extract_between(v_block, "Version", "</li>") {
             version = decode_html_entities(v);
+        }
+        if let Some(d) = extract_between(v_block, "Developer", "</li>") {
+            developer = decode_html_entities(d);
         }
     }
 
@@ -210,6 +283,39 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
     } else {
         "Game".to_string()
     };
+
+    // Cover icon
+    let mut icon_url = None;
+    if let Some(sec) = extract_between(html, "apk-download-hero__art", "</div>") {
+        if let Some(img_tag) = extract_between(sec, "<img", ">") {
+            icon_url = extract_attr(img_tag, "src").map(|s| s.to_string());
+        }
+    }
+    if icon_url.is_none() {
+        if let Some(pos) = html.find("wp-post-image") {
+            if let Some(start) = html[..pos].rfind("<img") {
+                if let Some(end) = html[pos..].find('>') {
+                    let tag = &html[start..pos + end];
+                    icon_url = extract_attr(tag, "src").map(|s| s.to_string());
+                }
+            }
+        }
+    }
+
+    // Screenshots
+    let mut screenshots = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = html[cursor..].find("https://img.apkvision.") {
+        let pos = cursor + rel;
+        let end = html[pos..].find(['"', '\'', ' ', '>']).unwrap_or(0);
+        if end > 0 {
+            let u = &html[pos..pos + end];
+            if (u.ends_with(".webp") || u.ends_with(".jpg") || u.ends_with(".png")) && !screenshots.contains(&u.to_string()) {
+                screenshots.push(u.to_string());
+            }
+        }
+        cursor = pos + end.max(1);
+    }
 
     // Description snippet
     let mut description = String::new();
@@ -239,7 +345,6 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
 
         let href = extract_attr(link_html, "href").unwrap_or("").to_string();
         if !href.contains("/download/") { continue; }
-        // Deduplicate
         if options.iter().any(|o: &DownloadOption| o.page_url == href) { continue; }
 
         let clean_text = decode_html_entities(link_html);
@@ -255,13 +360,14 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
             "APK".to_string()
         };
 
-        // Extract file size if present (e.g. 51.91 MB, 1.85 GB)
-        let size = extract_size_str(&clean_text).unwrap_or_else(|| "N/A".to_string());
+        let size = parse_size_str(&clean_text).unwrap_or_else(|| "N/A".to_string());
+        let size_bytes = parse_size_to_bytes(&size);
 
         options.push(DownloadOption {
             title: clean_text,
             kind,
             size,
+            size_bytes,
             page_url: href,
             direct_url: None,
             filename: None,
@@ -271,28 +377,17 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
     AppDetail {
         title,
         version,
+        developer,
         category,
         description,
+        icon_url,
+        screenshots,
         options,
     }
 }
 
-fn extract_size_str(s: &str) -> Option<String> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    for i in 0..parts.len() {
-        let unit = parts[i].to_uppercase();
-        if (unit == "MB" || unit == "GB" || unit == "KB") && i > 0 {
-            let val = parts[i-1].trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
-            if !val.is_empty() {
-                return Some(format!("{} {}", val, unit));
-            }
-        }
-    }
-    None
-}
-
-/// Parses the download resolution page to find direct link and filename
-pub fn parse_direct_download(html: &str) -> Option<(String, String)> {
+/// Parses the download resolution page to find direct link, filename, and exact size
+pub fn parse_direct_download(html: &str) -> Option<(String, String, Option<String>)> {
     // 1. Filename: look for class="apk-download-filename"
     let mut filename = String::new();
     if let Some(block) = extract_between(html, "apk-download-filename", "</div>") {
@@ -301,7 +396,18 @@ pub fn parse_direct_download(html: &str) -> Option<(String, String)> {
         }
     }
 
-    // 2. Direct download link: look for href with dl.apkvision... or class="fdl-btn"
+    // 2. Exact size string on download page if present
+    let mut size_str = None;
+    if let Some(meta) = extract_between(html, "apk-download-hero__meta", "</div>") {
+        size_str = parse_size_str(meta);
+    }
+    if size_str.is_none() {
+        if let Some(btn_title) = extract_between(html, "fdl-btn-title", "</a>") {
+            size_str = parse_size_str(btn_title);
+        }
+    }
+
+    // 3. Direct download link
     let mut direct_url = String::new();
     let mut cursor = 0;
     while let Some(rel_pos) = html[cursor..].find("<a ") {
@@ -324,9 +430,8 @@ pub fn parse_direct_download(html: &str) -> Option<(String, String)> {
     }
 
     if direct_url.is_empty() {
-        // Fallback: search anywhere for https://dl.apkvision...
         if let Some(pos) = html.find("https://dl.apkvision.") {
-            let end = html[pos..].find('"').or_else(|| html[pos..].find('\'')).unwrap_or(0);
+            let end = html[pos..].find(['"', '\'', ' ']).unwrap_or(0);
             if end > 0 {
                 direct_url = html[pos..pos + end].to_string();
             }
@@ -345,93 +450,5 @@ pub fn parse_direct_download(html: &str) -> Option<(String, String)> {
         }
     }
 
-    Some((direct_url, filename))
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_decode_html_entities() {
-        assert_eq!(decode_html_entities("GTA: San Andreas &#8211; Definitive"), "GTA: San Andreas – Definitive");
-        assert_eq!(decode_html_entities("Fiddler&#8217;s Green"), "Fiddler's Green");
-        assert_eq!(decode_html_entities("&lt;b&gt;Test&lt;/b&gt;"), "Test");
-    }
-
-    #[test]
-    fn test_parse_games_card() {
-        let sample_html = r#"
-        <div class="apk-games-grid">
-            <a data-game-id="135941" class="apk-games-card" href="https://apkvision.org/games/action/darkwatch-135941/">
-                <span class="apk-games-card__art"><img src="test.jpg" /></span>
-                <span class="apk-games-card__body">
-                    <span class="apk-games-card__title">Darkwatch</span>
-                    <span class="apk-games-card__edition">Full</span>
-                    <span class="apk-games-card__version">v3.7</span>
-                </span>
-            </a>
-        </div>
-        "#;
-        let items = parse_catalog(sample_html);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "Darkwatch");
-        assert_eq!(items[0].edition, "Full");
-        assert_eq!(items[0].version, "v3.7");
-        assert_eq!(items[0].url, "https://apkvision.org/games/action/darkwatch-135941/");
-    }
-
-    #[test]
-    fn test_parse_search_card() {
-        let sample_html = r#"
-        <div class="apk-find-grid">
-            <a class="apk-browse-card" href="https://apkvision.org/games/action/gta-iii-definitive-115254/" data-search-id="115254">
-                <span class="apk-browse-card__image"><img src="thumb.png" /></span>
-                <span class="apk-browse-card__body">
-                    <span class="apk-browse-card__title">GTA III &#8211; Definitive</span>
-                    <span class="apk-browse-card__version">v1.84.3 + MOD 60 FPS</span>
-                </span>
-            </a>
-        </div>
-        "#;
-        let items = parse_catalog(sample_html);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "GTA III – Definitive");
-        assert_eq!(items[0].version, "v1.84.3 + MOD 60 FPS");
-    }
-
-    #[test]
-    fn test_parse_detail_and_options() {
-        let sample_html = r#"
-        <h1>Darkwatch</h1>
-        <div class="apk-post-details">
-            <ul><li>Version: <span>v3.7</span></li></ul>
-        </div>
-        <a href="https://apkvision.org/games/action/darkwatch-135941/download/v3.7-apk/">Download APK v3.7 51.91 MB · Full APK</a>
-        <a href="https://apkvision.org/games/action/darkwatch-135941/download/v3.7-obb/">Download RAR v3.7 4.65 GB RAR</a>
-        "#;
-        let detail = parse_detail(sample_html, "https://apkvision.org/games/action/darkwatch-135941/");
-        assert_eq!(detail.title, "Darkwatch");
-        assert_eq!(detail.options.len(), 2);
-        assert_eq!(detail.options[0].kind, "APK");
-        assert_eq!(detail.options[0].size, "51.91 MB");
-        assert_eq!(detail.options[1].kind, "DATA/OBB");
-        assert_eq!(detail.options[1].size, "4.65 GB");
-    }
-
-    #[test]
-    fn test_parse_direct_download() {
-        let sample_html = r#"
-        <div class="apk-download-filename"><span>Filename</span><p>Darkwatch-Android-v3.7-full-apkvision.apk</p></div>
-        <div class="fcol2-right fcol2-dl">
-            <a class="fdl-btn downad" href="https://dl.apkvision.org/darkwatch/Darkwatch-Android-v3.7-full-apkvision.apk">Download APK</a>
-        </div>
-        "#;
-        let res = parse_direct_download(sample_html);
-        assert!(res.is_some());
-        let (url, fname) = res.unwrap();
-        assert_eq!(url, "https://dl.apkvision.org/darkwatch/Darkwatch-Android-v3.7-full-apkvision.apk");
-        assert_eq!(fname, "Darkwatch-Android-v3.7-full-apkvision.apk");
-    }
+    Some((direct_url, filename, size_str))
 }

@@ -6,6 +6,7 @@ description = "APKVision Store client for TrimUI: browse, search, and download A
 
 [dependencies]
 ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [[bin]]

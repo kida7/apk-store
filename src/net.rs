@@ -1,6 +1,9 @@
 //! Network helper for TrimUI: executes curl with cacert.pem, User-Agent,
-//! streaming downloads with real-time progress and speed measurement.
+//! streaming downloads with real-time progress and speed measurement,
+//! and image fetching/decoding (PNG, JPEG, WebP).
+#![allow(dead_code, unused_imports, unused_variables)]
 
+use crate::kit::png::Image;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +27,6 @@ pub fn ca_args() -> Vec<String> {
             return vec!["--cacert".into(), p.to_string_lossy().into_owned()];
         }
     }
-    // Fallback to system certificate bundle if available
     for sys in &["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"] {
         if Path::new(sys).exists() {
             return vec!["--cacert".into(), (*sys).into()];
@@ -51,6 +53,32 @@ pub fn fetch_html(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Decode raw image bytes (PNG, JPEG, WebP) into an RGBA Image
+pub fn decode_image(bytes: &[u8]) -> Option<Image> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(Image {
+        w: w as usize,
+        h: h as usize,
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// Fetch an image from URL and decode into RGBA Image
+pub fn fetch_image(url: &str) -> Option<Image> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsS", "-m", "10", "--connect-timeout", "5", "-L"]);
+    cmd.args(ca_args());
+    cmd.args(["-A", USER_AGENT]);
+    cmd.arg(url);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() { return None; }
+    decode_image(&output.stdout)
+}
+
 /// Query Content-Length via HTTP HEAD request
 pub fn query_file_size(url: &str) -> Option<u64> {
     let mut cmd = Command::new("curl");
@@ -63,16 +91,17 @@ pub fn query_file_size(url: &str) -> Option<u64> {
     let output = cmd.output().ok()?;
     if !output.status.success() { return None; }
     let head = String::from_utf8_lossy(&output.stdout);
+    let mut last_len = None;
     for line in head.lines() {
         if line.to_ascii_lowercase().starts_with("content-length:") {
             if let Some(val) = line.split(':').nth(1) {
                 if let Ok(num) = val.trim().parse::<u64>() {
-                    return Some(num);
+                    if num > 0 { last_len = Some(num); }
                 }
             }
         }
     }
-    None
+    last_len
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +119,7 @@ pub struct DownloadProgress {
 pub fn start_download(
     url: &str,
     target_path: &Path,
+    fallback_bytes: u64,
     tx: Sender<DownloadProgress>,
     stop: Arc<AtomicBool>,
 ) {
@@ -104,8 +134,9 @@ pub fn start_download(
 
     let part_path = target_path.with_extension("part");
 
-    // Attempt to get total file size
-    let total_size = query_file_size(url).unwrap_or(0);
+    // Attempt to get total file size, with fallback
+    let queried = query_file_size(url).unwrap_or(0);
+    let total_size = if queried > 0 { queried } else { fallback_bytes };
 
     let mut cmd = Command::new("curl");
     cmd.args(["-fL", "-sS", "--retry", "3", "-C", "-", "-m", "7200", "--connect-timeout", "15"]);
@@ -137,7 +168,6 @@ pub fn start_download(
     loop {
         std::thread::sleep(Duration::from_millis(250));
 
-        // Check if stopped by user
         if stop.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
@@ -148,12 +178,11 @@ pub fn start_download(
                 speed: 0,
                 percent: 0.0,
                 done: false,
-                error: Some("Download cancelled by user".to_string()),
+                error: Some("Đã hủy tải về theo yêu cầu".to_string()),
             });
             return;
         }
 
-        // Check child exit status
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
@@ -182,7 +211,7 @@ pub fn start_download(
                         percent: 0.0,
                         done: false,
                         error: Some(if stderr_msg.is_empty() {
-                            format!("curl exited with status {}", status)
+                            format!("curl exited with code {}", status)
                         } else {
                             stderr_msg.trim().to_string()
                         }),
@@ -191,7 +220,6 @@ pub fn start_download(
                 break;
             }
             Ok(None) => {
-                // Still running: sample file size to compute progress & speed
                 let current_bytes = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(last_bytes);
                 let now = Instant::now();
                 let dt = now.duration_since(last_time).as_secs_f64();

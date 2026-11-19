@@ -1,5 +1,6 @@
 //! apkvision-store: TrimUI native client for browsing, searching,
 //! and downloading APKs from APKVision directly into /mnt/SDCARD/Data/apk.
+//! Compatible with both TrimUI Smart Pro (1280x720) and TrimUI Brick (1024x768).
 #![allow(dead_code, unused_imports, unused_variables)]
 
 mod crawler;
@@ -8,12 +9,14 @@ mod kit;
 mod look;
 mod net;
 
-use crawler::{AppDetail, AppItem, DownloadOption};
+use crawler::{format_bytes, parse_size_to_bytes, AppDetail, AppItem, DownloadOption};
 use kb::VirtualKeyboard;
 use kit::input::{Key, Pads, BTN_A, BTN_B, BTN_MENU, BTN_X, BTN_Y, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP};
+use kit::png::Image;
 use kit::screen::Screen;
 use kit::ui::{Rgb, Ui};
 use net::DownloadProgress;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -25,7 +28,6 @@ const BTN_R1: u16 = 311;
 const BTN_SELECT: u16 = 314;
 const BTN_START: u16 = 315;
 
-const COLOR_BG: Rgb = (14, 15, 19);
 const COLOR_SURFACE: Rgb = (26, 28, 35);
 const COLOR_RAISED: Rgb = (36, 39, 49);
 const COLOR_ACCENT: Rgb = (92, 150, 255);
@@ -95,7 +97,7 @@ const TABS: &[CategoryTab] = &[
 struct DownloadedFile {
     name: String,
     path: PathBuf,
-    size_mb: f64,
+    bytes: u64,
 }
 
 enum ScreenMode {
@@ -104,6 +106,9 @@ enum ScreenMode {
         item: AppItem,
         detail: Option<AppDetail>,
         sel_option: usize,
+        sel_screenshot: usize,
+        focus_shots: bool,
+        fullscreen_shot: bool,
         loading: bool,
     },
     ConfirmDownload {
@@ -112,6 +117,7 @@ enum ScreenMode {
         direct_url: String,
         file_name: String,
         size_str: String,
+        size_bytes: u64,
     },
     Downloading {
         item_title: String,
@@ -129,9 +135,11 @@ enum ScreenMode {
 
 enum WorkerMsg {
     CatalogLoaded(Result<Vec<AppItem>, String>),
+    MoreLoaded(Result<Vec<AppItem>, String>, usize),
     DetailLoaded(Result<AppDetail, String>),
-    DirectResolved(Result<(String, String), String>),
+    DirectResolved(Result<(String, String, Option<String>), String>),
     DownloadTick(DownloadProgress),
+    ImageLoaded(String, Image),
 }
 
 struct App {
@@ -142,17 +150,22 @@ struct App {
     sel_idx: usize,
     scroll_offset: usize,
     loading: bool,
+    loading_more: bool,
+    has_more: bool,
     search_query: String,
     kb: VirtualKeyboard,
     downloaded_files: Vec<DownloadedFile>,
     sel_download_idx: usize,
     mode: ScreenMode,
     rx: Option<Receiver<WorkerMsg>>,
+    tx: std::sync::mpsc::Sender<WorkerMsg>,
+    images: HashMap<String, Image>,
+    detail_screenshots: Vec<Image>,
     status_toast: Option<(String, Instant)>,
 }
 
 impl App {
-    fn new(inbox: PathBuf) -> Self {
+    fn new(inbox: PathBuf, tx: std::sync::mpsc::Sender<WorkerMsg>, rx: Receiver<WorkerMsg>) -> Self {
         let _ = std::fs::create_dir_all(&inbox);
         Self {
             inbox,
@@ -162,12 +175,17 @@ impl App {
             sel_idx: 0,
             scroll_offset: 0,
             loading: false,
+            loading_more: false,
+            has_more: true,
             search_query: String::new(),
             kb: VirtualKeyboard::new(),
             downloaded_files: Vec::new(),
             sel_download_idx: 0,
             mode: ScreenMode::Catalog,
-            rx: None,
+            rx: Some(rx),
+            tx,
+            images: HashMap::new(),
+            detail_screenshots: Vec::new(),
             status_toast: None,
         }
     }
@@ -185,8 +203,8 @@ impl App {
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
                     if matches!(ext.as_str(), "apk" | "xapk" | "rar" | "zip" | "obb") {
                         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        let size_mb = path.metadata().map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
-                        list.push(DownloadedFile { name, path, size_mb });
+                        let bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
+                        list.push(DownloadedFile { name, path, bytes });
                     }
                 }
             }
@@ -204,6 +222,10 @@ impl App {
             return;
         }
 
+        self.page = 1;
+        self.has_more = true;
+        self.loading_more = false;
+
         let url = if self.tab == CategoryTab::Search {
             if self.search_query.is_empty() {
                 self.items.clear();
@@ -211,15 +233,14 @@ impl App {
             }
             format!("https://apkvision.org/?s={}", url_encode(&self.search_query))
         } else {
-            match self.tab.url(self.page) {
+            match self.tab.url(1) {
                 Some(u) => u,
                 None => return,
             }
         };
 
-        let (tx, rx) = channel();
         self.loading = true;
-        self.rx = Some(rx);
+        let tx = self.tx.clone();
 
         std::thread::spawn(move || {
             let res = net::fetch_html(&url).map(|html| crawler::parse_catalog(&html));
@@ -227,16 +248,59 @@ impl App {
         });
     }
 
+    fn maybe_load_more(&mut self) {
+        if self.loading || self.loading_more || !self.has_more {
+            return;
+        }
+        if self.tab == CategoryTab::Downloaded {
+            return;
+        }
+
+        let next_page = self.page + 1;
+        let url = if self.tab == CategoryTab::Search {
+            if self.search_query.is_empty() { return; }
+            format!("https://apkvision.org/page/{}/?s={}", next_page, url_encode(&self.search_query))
+        } else {
+            match self.tab.url(next_page) {
+                Some(u) => u,
+                None => return,
+            }
+        };
+
+        self.loading_more = true;
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            let res = net::fetch_html(&url).map(|html| crawler::parse_catalog(&html));
+            let _ = tx.send(WorkerMsg::MoreLoaded(res, next_page));
+        });
+    }
+
     fn load_detail(&mut self, item: AppItem) {
         let url = item.url.clone();
-        let (tx, rx) = channel();
+        let tx = self.tx.clone();
+        if let Some(ref iu) = item.icon_url {
+            if !self.images.contains_key(iu) {
+                let iu_clone = iu.clone();
+                let tx_icon = self.tx.clone();
+                std::thread::spawn(move || {
+                    if let Some(img) = net::fetch_image(&iu_clone) {
+                        let resized = img.resized(72, 72);
+                        let _ = tx_icon.send(WorkerMsg::ImageLoaded(iu_clone, resized));
+                    }
+                });
+            }
+        }
+        self.detail_screenshots.clear();
         self.mode = ScreenMode::Detail {
             item,
             detail: None,
             sel_option: 0,
+            sel_screenshot: 0,
+            focus_shots: false,
+            fullscreen_shot: false,
             loading: true,
         };
-        self.rx = Some(rx);
 
         std::thread::spawn(move || {
             let res = net::fetch_html(&url).map(|html| crawler::parse_detail(&html, &url));
@@ -246,9 +310,8 @@ impl App {
 
     fn resolve_and_confirm(&mut self, _item_title: String, opt: DownloadOption) {
         let page_url = opt.page_url.clone();
-        let (tx, rx) = channel();
+        let tx = self.tx.clone();
         self.toast("Đang lấy link tải trực tiếp...");
-        self.rx = Some(rx);
 
         std::thread::spawn(move || {
             let res = net::fetch_html(&page_url).and_then(|html| {
@@ -258,18 +321,16 @@ impl App {
         });
     }
 
-    fn start_download(&mut self, item_title: String, direct_url: String, file_name: String) {
+    fn start_download(&mut self, item_title: String, direct_url: String, file_name: String, fallback_bytes: u64) {
         let target_path = self.inbox.join(&file_name);
         let stop_signal = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_signal.clone();
-
-        let (tx, rx) = channel();
-        self.rx = Some(rx);
+        let tx = self.tx.clone();
 
         let initial_progress = DownloadProgress {
             file_name: file_name.clone(),
             downloaded: 0,
-            total: 0,
+            total: fallback_bytes,
             speed: 0,
             percent: 0.0,
             done: false,
@@ -288,7 +349,7 @@ impl App {
             let p_tx_worker = p_tx.clone();
 
             std::thread::spawn(move || {
-                net::start_download(&direct_url, &target_path, p_tx_worker, stop_clone);
+                net::start_download(&direct_url, &target_path, fallback_bytes, p_tx_worker, stop_clone);
             });
 
             while let Ok(prog) = p_rx.recv() {
@@ -301,21 +362,10 @@ impl App {
 
     fn pump(&mut self) {
         let mut msgs = Vec::new();
-        let mut disconnected = false;
         if let Some(rx) = &self.rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(m) => msgs.push(m),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
+            while let Ok(m) = rx.try_recv() {
+                msgs.push(m);
             }
-        }
-        if disconnected {
-            self.rx = None;
         }
 
         for msg in msgs {
@@ -324,6 +374,21 @@ impl App {
                     self.loading = false;
                     match res {
                         Ok(items) => {
+                            // Queue image icon downloads for top items
+                            for it in items.iter().take(12) {
+                                if let Some(icon_u) = &it.icon_url {
+                                    if !self.images.contains_key(icon_u) {
+                                        let u = icon_u.clone();
+                                        let tx = self.tx.clone();
+                                        std::thread::spawn(move || {
+                                            if let Some(img) = net::fetch_image(&u) {
+                                                let resized = img.resized(72, 72);
+                                                let _ = tx.send(WorkerMsg::ImageLoaded(u, resized));
+                                            }
+                                        });
+                                    }
+                                }
+                            }
                             self.items = items;
                             self.sel_idx = 0;
                             self.scroll_offset = 0;
@@ -336,11 +401,60 @@ impl App {
                         }
                     }
                 }
+                WorkerMsg::MoreLoaded(res, next_page) => {
+                    self.loading_more = false;
+                    match res {
+                        Ok(new_items) => {
+                            if new_items.is_empty() {
+                                self.has_more = false;
+                            } else {
+                                self.page = next_page;
+                                for it in new_items.iter().take(8) {
+                                    if let Some(icon_u) = &it.icon_url {
+                                        if !self.images.contains_key(icon_u) {
+                                            let u = icon_u.clone();
+                                            let tx = self.tx.clone();
+                                            std::thread::spawn(move || {
+                                                if let Some(img) = net::fetch_image(&u) {
+                                                    let resized = img.resized(72, 72);
+                                                    let _ = tx.send(WorkerMsg::ImageLoaded(u, resized));
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                for it in new_items {
+                                    if !self.items.iter().any(|existing| existing.url == it.url) {
+                                        self.items.push(it);
+                                    }
+                                }
+                                self.toast(&format!("Đã tải trang {} ({} mục)", next_page, self.items.len()));
+                            }
+                        }
+                        Err(_) => {
+                            self.has_more = false;
+                        }
+                    }
+                }
                 WorkerMsg::DetailLoaded(res) => {
                     if let ScreenMode::Detail { detail, loading, .. } = &mut self.mode {
                         *loading = false;
                         match res {
-                            Ok(d) => *detail = Some(d),
+                            Ok(d) => {
+                                // Load screenshots in background (up to 4)
+                                for shot_url in d.screenshots.iter().take(4) {
+                                    let su = shot_url.clone();
+                                    let tx = self.tx.clone();
+                                    std::thread::spawn(move || {
+                                        if let Some(img) = net::fetch_image(&su) {
+                                            let thumb = img.resized(280, 158);
+                                            let _ = tx.send(WorkerMsg::ImageLoaded(format!("{}_thumb", su), thumb));
+                                            let _ = tx.send(WorkerMsg::ImageLoaded(su, img));
+                                        }
+                                    });
+                                }
+                                *detail = Some(d);
+                            }
                             Err(e) => {
                                 self.mode = ScreenMode::Message {
                                     title: "Lỗi tải thông tin".into(),
@@ -353,17 +467,22 @@ impl App {
                 }
                 WorkerMsg::DirectResolved(res) => {
                     match res {
-                        Ok((direct_url, file_name)) => {
+                        Ok((direct_url, file_name, resolved_size_str)) => {
                             if let ScreenMode::Detail { item, detail, sel_option, .. } = &self.mode {
                                 let opt = detail.as_ref().and_then(|d| d.options.get(*sel_option));
-                                let size_str = opt.map(|o| o.size.clone()).unwrap_or_else(|| "N/A".into());
+                                let size_str = resolved_size_str
+                                    .or_else(|| opt.map(|o| o.size.clone()))
+                                    .unwrap_or_else(|| "N/A".into());
+                                let size_bytes = parse_size_to_bytes(&size_str);
                                 let opt_title = opt.map(|o| o.title.clone()).unwrap_or_else(|| "APK".into());
+
                                 self.mode = ScreenMode::ConfirmDownload {
                                     item_title: item.title.clone(),
                                     option_title: opt_title,
                                     direct_url,
                                     file_name,
                                     size_str,
+                                    size_bytes,
                                 };
                             }
                         }
@@ -396,11 +515,14 @@ impl App {
                         }
                     }
                 }
+                WorkerMsg::ImageLoaded(url, img) => {
+                    self.images.insert(url, img);
+                }
             }
         }
     }
 
-    fn handle_key(&mut self, key: Key) -> bool {
+    fn handle_key(&mut self, key: Key, is_wide: bool) -> bool {
         if !key.down { return false; }
 
         match &mut self.mode {
@@ -443,12 +565,13 @@ impl App {
                 return false;
             }
 
-            ScreenMode::ConfirmDownload { item_title, direct_url, file_name, .. } => {
+            ScreenMode::ConfirmDownload { item_title, direct_url, file_name, size_bytes, .. } => {
                 if key.code == BTN_A || key.code == BTN_START {
                     let it = item_title.clone();
                     let du = direct_url.clone();
                     let fn_str = file_name.clone();
-                    self.start_download(it, du, fn_str);
+                    let sb = *size_bytes;
+                    self.start_download(it, du, fn_str, sb);
                 } else if key.code == BTN_B {
                     self.mode = ScreenMode::Catalog;
                 }
@@ -463,22 +586,63 @@ impl App {
                 return false;
             }
 
-            ScreenMode::Detail { item, detail, sel_option, loading } => {
+            ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, loading } => {
                 if *loading {
                     if key.code == BTN_B { self.mode = ScreenMode::Catalog; }
                     return false;
                 }
                 if let Some(d) = detail {
                     let num_opts = d.options.len();
+                    let num_shots = d.screenshots.len().min(4);
+
+                    if *fullscreen_shot {
+                        match key.code {
+                            KEY_LEFT => {
+                                if *sel_screenshot > 0 { *sel_screenshot -= 1; }
+                            }
+                            KEY_RIGHT => {
+                                if *sel_screenshot + 1 < num_shots { *sel_screenshot += 1; }
+                            }
+                            BTN_B | BTN_A | BTN_MENU => {
+                                *fullscreen_shot = false;
+                            }
+                            _ => {}
+                        }
+                        return false;
+                    }
+
                     match key.code {
                         KEY_UP => {
-                            if *sel_option > 0 { *sel_option -= 1; }
+                            if *focus_shots {
+                                // Already at top
+                            } else if *sel_option == 0 && num_shots > 0 {
+                                *focus_shots = true;
+                            } else if *sel_option > 0 {
+                                *sel_option -= 1;
+                            }
                         }
                         KEY_DOWN => {
-                            if num_opts > 0 && *sel_option + 1 < num_opts { *sel_option += 1; }
+                            if *focus_shots {
+                                *focus_shots = false;
+                                *sel_option = 0;
+                            } else if num_opts > 0 && *sel_option + 1 < num_opts {
+                                *sel_option += 1;
+                            }
+                        }
+                        KEY_LEFT => {
+                            if *focus_shots && *sel_screenshot > 0 {
+                                *sel_screenshot -= 1;
+                            }
+                        }
+                        KEY_RIGHT => {
+                            if *focus_shots && *sel_screenshot + 1 < num_shots {
+                                *sel_screenshot += 1;
+                            }
                         }
                         BTN_A => {
-                            if let Some(opt) = d.options.get(*sel_option).cloned() {
+                            if *focus_shots {
+                                *fullscreen_shot = true;
+                            } else if let Some(opt) = d.options.get(*sel_option).cloned() {
                                 let it = item.title.clone();
                                 self.resolve_and_confirm(it, opt);
                             }
@@ -496,27 +660,19 @@ impl App {
 
             ScreenMode::Catalog => {
                 match key.code {
-                    BTN_MENU => return true, // Exit app cleanly
-                    BTN_L1 => {
-                        self.switch_tab_prev();
-                    }
-                    BTN_R1 => {
-                        self.switch_tab_next();
-                    }
+                    BTN_MENU => return true,
+                    BTN_L1 => self.switch_tab_prev(),
+                    BTN_R1 => self.switch_tab_next(),
                     BTN_X => {
-                        // Open search keyboard
                         self.kb.reset(&self.search_query);
                         self.mode = ScreenMode::Keyboard;
                     }
-                    BTN_Y => {
-                        // Refresh
-                        self.load_catalog();
-                    }
+                    BTN_Y => self.load_catalog(),
                     _ => {
                         if self.tab == CategoryTab::Downloaded {
                             self.handle_downloaded_nav(key.code);
                         } else {
-                            self.handle_catalog_nav(key.code);
+                            self.handle_catalog_nav(key.code, is_wide);
                         }
                     }
                 }
@@ -546,28 +702,37 @@ impl App {
         self.load_catalog();
     }
 
-    fn handle_catalog_nav(&mut self, code: u16) {
+    fn handle_catalog_nav(&mut self, code: u16, is_wide: bool) {
         let n = self.items.len();
         if n == 0 { return; }
+        let step = if is_wide { 2 } else { 1 };
 
         match code {
             KEY_UP => {
-                if self.sel_idx >= 2 {
-                    self.sel_idx -= 2;
+                if self.sel_idx >= step {
+                    self.sel_idx -= step;
                 }
             }
             KEY_DOWN => {
-                if self.sel_idx + 2 < n {
-                    self.sel_idx += 2;
+                if self.sel_idx + step < n {
+                    self.sel_idx += step;
                 } else if self.sel_idx + 1 < n {
                     self.sel_idx = n - 1;
                 }
+                if self.sel_idx + step * 2 >= n {
+                    self.maybe_load_more();
+                }
             }
             KEY_LEFT => {
-                if self.sel_idx > 0 { self.sel_idx -= 1; }
+                if is_wide && self.sel_idx > 0 { self.sel_idx -= 1; }
             }
             KEY_RIGHT => {
-                if self.sel_idx + 1 < n { self.sel_idx += 1; }
+                if is_wide && self.sel_idx + 1 < n {
+                    self.sel_idx += 1;
+                    if self.sel_idx + step * 2 >= n {
+                        self.maybe_load_more();
+                    }
+                }
             }
             BTN_A => {
                 if let Some(item) = self.items.get(self.sel_idx).cloned() {
@@ -575,15 +740,12 @@ impl App {
                 }
             }
             BTN_SELECT => {
-                // Next page
-                self.page += 1;
-                self.load_catalog();
+                self.maybe_load_more();
             }
             _ => {}
         }
 
-        // Adjust scroll offset (visible rows: 4 rows = 8 cards)
-        let row = self.sel_idx / 2;
+        let row = self.sel_idx / step;
         if row < self.scroll_offset {
             self.scroll_offset = row;
         } else if row >= self.scroll_offset + 3 {
@@ -604,9 +766,10 @@ impl App {
             }
             BTN_A => {
                 let file = &self.downloaded_files[self.sel_download_idx];
+                let sz_str = format_bytes(file.bytes);
                 self.mode = ScreenMode::Message {
                     title: "Thông tin file".into(),
-                    message: format!("Tên: {}\nDung lượng: {:.1} MB\nĐường dẫn: {}\n\nBạn có thể cài đặt bằng APK Installer.", file.name, file.size_mb, file.path.display()),
+                    message: format!("Tên: {}\nDung lượng: {}\nĐường dẫn: {}\n\nBạn có thể cài đặt bằng APK Installer.", file.name, sz_str, file.path.display()),
                     is_error: false,
                 };
             }
@@ -627,9 +790,15 @@ impl App {
                 }
                 self.draw_footer(ui);
             }
-            ScreenMode::Detail { item, detail, sel_option, loading } => {
-                self.draw_header(ui);
-                self.draw_detail_view(ui, item, detail.as_ref(), *sel_option, *loading);
+            ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, loading } => {
+                if *fullscreen_shot {
+                    if let Some(d) = detail.as_ref() {
+                        self.draw_fullscreen_screenshot(ui, item, d, *sel_screenshot);
+                    }
+                } else {
+                    self.draw_header(ui);
+                    self.draw_detail_view(ui, item, detail.as_ref(), *sel_option, *sel_screenshot, *focus_shots, *loading);
+                }
             }
             ScreenMode::ConfirmDownload { item_title, option_title, file_name, size_str, .. } => {
                 self.draw_header(ui);
@@ -648,7 +817,7 @@ impl App {
             }
         }
 
-        // Draw toast message if active (within 3 seconds)
+        // Draw toast
         if let Some((toast_msg, t0)) = &self.status_toast {
             if t0.elapsed() < Duration::from_secs(3) {
                 let tw = ui.measure(toast_msg, 20) + ui.px(36);
@@ -662,52 +831,50 @@ impl App {
     }
 
     fn draw_header(&self, ui: &mut Ui) {
-        let (w, _h) = (ui.w(), ui.h());
+        let w = ui.w();
 
-        // Header bar background
         look::round(ui, 0, 0, w, ui.px(64), 0, COLOR_SURFACE, 1.0);
         look::line_h(ui, 0, ui.px(64), w, COLOR_RAISED);
 
-        // Logo
-        ui.text(ui.px(24), ui.px(18), "APKVision", 26, COLOR_ACCENT);
-        ui.text(ui.px(150), ui.px(22), "Store", 22, COLOR_TEXT);
+        // Logo text
+        ui.text(ui.px(20), ui.px(18), "APKVision", 24, COLOR_ACCENT);
+        ui.text(ui.px(135), ui.px(21), "Store", 21, COLOR_TEXT);
 
         // Category Tabs
-        let mut tab_x = ui.px(260);
+        let mut tab_x = ui.px(205);
         for tab in TABS {
             let is_sel = *tab == self.tab;
-            let tw = ui.measure(tab.label(), 20) + ui.px(24);
+            let tw = ui.measure(tab.label(), 18) + ui.px(16);
             let tab_y = ui.px(14);
             let tab_h = ui.px(36);
 
             if is_sel {
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), COLOR_ACCENT, 1.0);
-                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), 20, COLOR_INK);
+                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), 18, COLOR_INK);
             } else {
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), COLOR_RAISED, 0.6);
-                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), 20, COLOR_DIM);
+                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), 18, COLOR_DIM);
             }
-            tab_x += tw + ui.px(10);
+            tab_x += tw + ui.px(6);
         }
 
-        // Search pill indication on right
+        // Search query indicator on right
         if !self.search_query.is_empty() && self.tab == CategoryTab::Search {
             let q_str = format!("\"{}\"", self.search_query);
-            let qw = ui.measure(&q_str, 18) + ui.px(20);
-            let qx = w - qw - ui.px(24);
+            let qw = ui.measure(&q_str, 17) + ui.px(16);
+            let qx = w - qw - ui.px(16);
             look::round(ui, qx, ui.px(16), qw, ui.px(32), ui.px(6), COLOR_RAISED, 0.9);
-            ui.text(qx + ui.px(10), ui.px(21), &q_str, 18, COLOR_YELLOW);
+            ui.text(qx + ui.px(8), ui.px(21), &q_str, 17, COLOR_YELLOW);
         }
     }
 
     fn draw_catalog_grid(&self, ui: &mut Ui) {
         let (w, h) = (ui.w(), ui.h());
-        let top_y = ui.px(76);
+        let top_y = ui.px(74);
         let bottom_y = h - ui.px(54);
 
         if self.loading {
-            let load_txt = "Đang tải dữ liệu từ APKVision...";
-            ui.text_center(w / 2, h / 2 - ui.px(20), load_txt, 24, COLOR_TEXT);
+            ui.text_center(w / 2, h / 2 - ui.px(20), "Đang tải dữ liệu từ APKVision...", 24, COLOR_TEXT);
             return;
         }
 
@@ -721,28 +888,31 @@ impl App {
             return;
         }
 
-        let margin_x = ui.px(30);
-        let col_w = (w - margin_x * 2 - ui.px(20)) / 2;
+        let margin_x = ui.px(24);
+        // Adaptive column count: 2 columns on Smart Pro (1280) and Brick (1024)
+        let is_wide = w >= 980;
+        let cols = if is_wide { 2 } else { 1 };
+        let gap_x = ui.px(14);
+        let col_w = (w - margin_x * 2 - (cols - 1) * gap_x) / cols;
         let card_h = ui.px(98);
-        let gap_y = ui.px(12);
+        let gap_y = ui.px(10);
 
         let start_row = self.scroll_offset;
-        let rows_to_draw = 4; // 4 rows fit on screen
+        let rows_to_draw = ((bottom_y - top_y) / (card_h + gap_y)).max(1) as usize;
 
         for r in 0..rows_to_draw {
             let row_idx = start_row + r;
             let cy = top_y + r as i32 * (card_h + gap_y);
             if cy + card_h > bottom_y { break; }
 
-            for c in 0..2 {
-                let item_idx = row_idx * 2 + c;
+            for c in 0..cols {
+                let item_idx = row_idx * (cols as usize) + (c as usize);
                 if item_idx >= self.items.len() { break; }
 
                 let item = &self.items[item_idx];
-                let cx = margin_x + c as i32 * (col_w + ui.px(20));
+                let cx = margin_x + c * (col_w + gap_x);
                 let is_sel = item_idx == self.sel_idx;
 
-                // Card background
                 let fill = if is_sel { COLOR_RAISED } else { COLOR_SURFACE };
                 look::round(ui, cx, cy, col_w, card_h, ui.px(10), fill, 1.0);
 
@@ -753,23 +923,46 @@ impl App {
                     look::outline(ui, cx, cy, col_w, card_h, ui.px(10), ui.px(1), COLOR_RAISED, 0.8);
                 }
 
-                // App Title
-                let title_w = col_w - ui.px(36);
-                let title_clipped = clip_text(ui, &item.title, 22, title_w);
+                // App Icon / Thumbnail
+                let icon_x = cx + ui.px(12);
+                let icon_y = cy + ui.px(13);
+                let icon_sz = ui.px(72);
+
+                let mut drawn_icon = false;
+                if let Some(u) = &item.icon_url {
+                    if let Some(cached_img) = self.images.get(u) {
+                        ui.image(icon_x, icon_y, cached_img);
+                        drawn_icon = true;
+                    }
+                }
+                if !drawn_icon {
+                    // Sleek fallback initial plate
+                    let initial = item.title.chars().next().unwrap_or('A').to_uppercase().to_string();
+                    look::round(ui, icon_x, icon_y, icon_sz, icon_sz, ui.px(8), COLOR_SURFACE, 1.0);
+                    look::outline(ui, icon_x, icon_y, icon_sz, icon_sz, ui.px(8), ui.px(1), COLOR_ACCENT, 0.5);
+                    ui.text_center(icon_x + icon_sz / 2, icon_y + icon_sz / 2 - ui.px(12), &initial, 28, COLOR_ACCENT);
+                }
+
+                // Text body next to icon
+                let text_x = icon_x + icon_sz + ui.px(14);
+                let text_w = col_w - icon_sz - ui.px(38);
+
+                let title_clipped = clip_text(ui, &item.title, 21, text_w);
                 let title_c = if is_sel { COLOR_ACCENT } else { COLOR_TEXT };
-                ui.text(cx + ui.px(18), cy + ui.px(16), &title_clipped, 22, title_c);
+                ui.text(text_x, cy + ui.px(14), &title_clipped, 21, title_c);
 
-                // Version & Edition badge
                 let ver_txt = if item.version.is_empty() { "Phiên bản mới nhất" } else { &item.version };
-                ui.text(cx + ui.px(18), cy + ui.px(54), ver_txt, 18, COLOR_DIM);
+                let ver_clipped = clip_text(ui, ver_txt, 17, text_w - ui.px(70));
+                ui.text(text_x, cy + ui.px(48), &ver_clipped, 17, COLOR_DIM);
 
+                // Edition badge
                 if !item.edition.is_empty() {
-                    let ew = ui.measure(&item.edition, 16) + ui.px(16);
-                    let ex = cx + col_w - ew - ui.px(18);
-                    let ey = cy + ui.px(52);
-                    look::round(ui, ex, ey, ew, ui.px(24), ui.px(4), COLOR_SURFACE, 1.0);
-                    look::outline(ui, ex, ey, ew, ui.px(24), ui.px(4), ui.px(1), COLOR_GREEN, 0.8);
-                    ui.text_center(ex + ew / 2, ey + ui.px(3), &item.edition, 16, COLOR_GREEN);
+                    let ew = ui.measure(&item.edition, 15) + ui.px(14);
+                    let ex = cx + col_w - ew - ui.px(14);
+                    let ey = cy + ui.px(48);
+                    look::round(ui, ex, ey, ew, ui.px(22), ui.px(4), COLOR_SURFACE, 1.0);
+                    look::outline(ui, ex, ey, ew, ui.px(22), ui.px(4), ui.px(1), COLOR_GREEN, 0.8);
+                    ui.text_center(ex + ew / 2, ey + ui.px(3), &item.edition, 15, COLOR_GREEN);
                 }
             }
         }
@@ -786,9 +979,9 @@ impl App {
             return;
         }
 
-        let margin_x = ui.px(40);
+        let margin_x = ui.px(30);
         let row_w = w - margin_x * 2;
-        let row_h = ui.px(52);
+        let row_h = ui.px(54);
         let gap = ui.px(8);
 
         for (i, file) in self.downloaded_files.iter().enumerate().take(8) {
@@ -803,87 +996,183 @@ impl App {
                 look::outline(ui, margin_x, ry, row_w, row_h, ui.px(8), ui.px(2), COLOR_ACCENT, 1.0);
             }
 
-            // File icon / bullet
+            // File pill
             ui.text(margin_x + ui.px(18), ry + ui.px(14), "APK", 18, COLOR_GREEN);
             let name_clipped = clip_text(ui, &file.name, 20, row_w - ui.px(220));
             ui.text(margin_x + ui.px(70), ry + ui.px(14), &name_clipped, 20, if is_sel { COLOR_TEXT } else { COLOR_DIM });
 
-            let size_str = format!("{:.1} MB", file.size_mb);
-            ui.text(margin_x + row_w - ui.px(120), ry + ui.px(14), &size_str, 18, COLOR_YELLOW);
+            let sz_str = format_bytes(file.bytes);
+            ui.text(margin_x + row_w - ui.px(120), ry + ui.px(14), &sz_str, 18, COLOR_YELLOW);
         }
     }
 
-    fn draw_detail_view(&self, ui: &mut Ui, item: &AppItem, detail: Option<&AppDetail>, sel_option: usize, loading: bool) {
+    fn draw_detail_view(&self, ui: &mut Ui, item: &AppItem, detail: Option<&AppDetail>, sel_option: usize, sel_screenshot: usize, focus_shots: bool, loading: bool) {
         let (w, h) = (ui.w(), ui.h());
-        let top_y = ui.px(76);
+        let top_y = ui.px(74);
 
-        // Header Title Card
-        let card_w = w - ui.px(60);
-        let card_x = ui.px(30);
-        look::round(ui, card_x, top_y, card_w, ui.px(88), ui.px(12), COLOR_SURFACE, 1.0);
-        look::outline(ui, card_x, top_y, card_w, ui.px(88), ui.px(12), ui.px(1), COLOR_RAISED, 0.9);
+        let margin_x = ui.px(24);
+        let card_w = w - margin_x * 2;
 
-        ui.text(card_x + ui.px(24), top_y + ui.px(16), &item.title, 26, COLOR_ACCENT);
-        let sub = format!("{}  •  {}", item.edition, if item.version.is_empty() { "Latest" } else { &item.version });
-        ui.text(card_x + ui.px(24), top_y + ui.px(52), &sub, 20, COLOR_DIM);
+        // Top info card
+        let top_card_h = ui.px(100);
+        look::round(ui, margin_x, top_y, card_w, top_card_h, ui.px(12), COLOR_SURFACE, 1.0);
+        look::outline(ui, margin_x, top_y, card_w, top_card_h, ui.px(12), ui.px(1), COLOR_RAISED, 0.9);
+
+        // Icon
+        let icon_x = margin_x + ui.px(14);
+        let icon_y = top_y + ui.px(14);
+        let icon_sz = ui.px(72);
+        let mut drawn_icon = false;
+        if let Some(u) = &item.icon_url {
+            if let Some(cached_img) = self.images.get(u) {
+                ui.image(icon_x, icon_y, cached_img);
+                drawn_icon = true;
+            }
+        }
+        if !drawn_icon {
+            let initial = item.title.chars().next().unwrap_or('A').to_uppercase().to_string();
+            look::round(ui, icon_x, icon_y, icon_sz, icon_sz, ui.px(8), COLOR_SURFACE, 1.0);
+            ui.text_center(icon_x + icon_sz / 2, icon_y + icon_sz / 2 - ui.px(12), &initial, 28, COLOR_ACCENT);
+        }
+
+        // Title & metadata
+        let info_x = icon_x + icon_sz + ui.px(16);
+        let title_clipped = clip_text(ui, &item.title, 24, card_w - icon_sz - ui.px(48));
+        ui.text(info_x, top_y + ui.px(14), &title_clipped, 24, COLOR_ACCENT);
+
+        let dev_str = detail.map(|d| d.developer.as_str()).unwrap_or("High Moon / APKVision");
+        let sub = format!("{}  •  {}  •  {}", item.edition, if item.version.is_empty() { "Latest" } else { &item.version }, dev_str);
+        ui.text(info_x, top_y + ui.px(48), &clip_text(ui, &sub, 18, card_w - icon_sz - ui.px(48)), 18, COLOR_DIM);
 
         if loading {
-            ui.text_center(w / 2, h / 2, "Đang tải các tùy chọn tải về từ APKVision...", 22, COLOR_TEXT);
+            ui.text_center(w / 2, top_y + ui.px(220), "Đang tải thông tin chi tiết & hình ảnh...", 22, COLOR_TEXT);
             return;
         }
 
         let Some(d) = detail else {
-            ui.text_center(w / 2, h / 2, "Không có dữ liệu chi tiết.", 22, COLOR_DIM);
+            ui.text_center(w / 2, top_y + ui.px(220), "Không có dữ liệu chi tiết.", 22, COLOR_DIM);
             return;
         };
 
-        // Download Options List
-        let opts_y = top_y + ui.px(104);
-        ui.text(card_x + ui.px(8), opts_y, "CÁC BẢN TẢI VỀ CÓ SẴN (Nhấn [A] để tải vào /mnt/SDCARD/Data/apk):", 20, COLOR_TEXT);
+        // Screenshots gallery row
+        let shots_y = top_y + top_card_h + ui.px(10);
+        let num_shots = d.screenshots.len().min(4);
 
-        let mut cur_y = opts_y + ui.px(34);
-        let opt_h = ui.px(62);
+        let (shot_w, shot_h) = if num_shots > 0 {
+            ui.text(margin_x, shots_y, "ẢNH CHỤP MÀN HÌNH (Nhấn [A] để xem phóng to):", 17, COLOR_TEXT);
+            let gap = ui.px(10);
+            let sw = ((card_w - gap * (num_shots as i32 - 1).max(0)) / num_shots as i32).min(ui.px(280));
+            let sh = (sw * 9) / 16;
+            let mut sx = margin_x;
+            for s_idx in 0..num_shots {
+                let su = &d.screenshots[s_idx];
+                let is_sel_shot = focus_shots && s_idx == sel_screenshot;
 
-        for (idx, opt) in d.options.iter().enumerate() {
-            let is_sel = idx == sel_option;
+                let sy = shots_y + ui.px(24);
+                look::round(ui, sx, sy, sw, sh, ui.px(8), COLOR_SURFACE, 1.0);
+
+                let thumb_key = format!("{}_thumb", su);
+                if let Some(cached_shot) = self.images.get(&thumb_key).or_else(|| self.images.get(su)) {
+                    ui.image(sx, sy, cached_shot);
+                } else {
+                    ui.text_center(sx + sw / 2, sy + sh / 2 - ui.px(8), "Đang tải...", 15, COLOR_DIM);
+                }
+
+                if is_sel_shot {
+                    look::glow_round(ui, sx, sy, sw, sh, ui.px(8), COLOR_ACCENT, 0.9);
+                    look::outline(ui, sx, sy, sw, sh, ui.px(8), ui.px(2), COLOR_ACCENT, 1.0);
+                } else {
+                    look::outline(ui, sx, sy, sw, sh, ui.px(8), ui.px(1), COLOR_RAISED, 0.7);
+                }
+
+                sx += sw + gap;
+            }
+            (sw, sh)
+        } else {
+            (0, 0)
+        };
+
+        // Download options section
+        let opts_y = if num_shots > 0 { shots_y + shot_h + ui.px(36) } else { shots_y + ui.px(10) };
+        ui.text(margin_x, opts_y, "CÁC BẢN CÀI ĐẶT CÓ SẴN (Lưu vào /mnt/SDCARD/Data/apk):", 17, COLOR_TEXT);
+
+        let mut cur_y = opts_y + ui.px(24);
+        let opt_h = ui.px(48);
+
+        for (idx, opt) in d.options.iter().enumerate().take(3) {
+            let is_sel = !focus_shots && idx == sel_option;
             let fill = if is_sel { COLOR_RAISED } else { COLOR_SURFACE };
 
-            look::round(ui, card_x, cur_y, card_w, opt_h, ui.px(8), fill, 1.0);
+            look::round(ui, margin_x, cur_y, card_w, opt_h, ui.px(8), fill, 1.0);
             if is_sel {
-                look::glow_round(ui, card_x, cur_y, card_w, opt_h, ui.px(8), COLOR_GREEN, 0.85);
-                look::outline(ui, card_x, cur_y, card_w, opt_h, ui.px(8), ui.px(2), COLOR_GREEN, 1.0);
+                look::glow_round(ui, margin_x, cur_y, card_w, opt_h, ui.px(8), COLOR_GREEN, 0.85);
+                look::outline(ui, margin_x, cur_y, card_w, opt_h, ui.px(8), ui.px(2), COLOR_GREEN, 1.0);
             } else {
-                look::outline(ui, card_x, cur_y, card_w, opt_h, ui.px(8), ui.px(1), COLOR_RAISED, 0.8);
+                look::outline(ui, margin_x, cur_y, card_w, opt_h, ui.px(8), ui.px(1), COLOR_RAISED, 0.8);
             }
 
             // Kind badge
-            let kw = ui.measure(&opt.kind, 18) + ui.px(20);
-            look::round(ui, card_x + ui.px(16), cur_y + ui.px(14), kw, ui.px(34), ui.px(6), COLOR_SURFACE, 1.0);
-            look::outline(ui, card_x + ui.px(16), cur_y + ui.px(14), kw, ui.px(34), ui.px(6), ui.px(1), COLOR_ACCENT, 0.8);
-            ui.text_center(card_x + ui.px(16) + kw / 2, cur_y + ui.px(20), &opt.kind, 18, COLOR_ACCENT);
+            let kw = ui.measure(&opt.kind, 16) + ui.px(16);
+            look::round(ui, margin_x + ui.px(12), cur_y + ui.px(10), kw, ui.px(28), ui.px(6), COLOR_SURFACE, 1.0);
+            ui.text_center(margin_x + ui.px(12) + kw / 2, cur_y + ui.px(14), &opt.kind, 16, COLOR_ACCENT);
 
-            // Option title
-            let opt_text = clip_text(ui, &opt.title, 20, card_w - kw - ui.px(180));
-            ui.text(card_x + ui.px(26) + kw, cur_y + ui.px(20), &opt_text, 20, COLOR_TEXT);
+            // Title
+            let opt_text = clip_text(ui, &opt.title, 18, card_w - kw - ui.px(160));
+            ui.text(margin_x + ui.px(20) + kw, cur_y + ui.px(14), &opt_text, 18, COLOR_TEXT);
 
             // Size badge
-            let sw = ui.measure(&opt.size, 18) + ui.px(20);
-            let sx = card_x + card_w - sw - ui.px(18);
-            look::round(ui, sx, cur_y + ui.px(14), sw, ui.px(34), ui.px(6), COLOR_SURFACE, 1.0);
-            ui.text_center(sx + sw / 2, cur_y + ui.px(20), &opt.size, 18, COLOR_YELLOW);
+            let sw = ui.measure(&opt.size, 17) + ui.px(18);
+            let sx = margin_x + card_w - sw - ui.px(12);
+            look::round(ui, sx, cur_y + ui.px(10), sw, ui.px(28), ui.px(6), COLOR_SURFACE, 1.0);
+            ui.text_center(sx + sw / 2, cur_y + ui.px(14), &opt.size, 17, COLOR_YELLOW);
 
-            cur_y += opt_h + ui.px(10);
+            cur_y += opt_h + ui.px(6);
         }
 
-        // Footer Hint
-        let foot_y = h - ui.px(42);
-        ui.text(ui.px(30), foot_y, "[D-pad Lên/Xuống] Chọn bản tải   [A] Xác nhận tải   [B] Quay lại", 18, COLOR_DIM);
+        // Footer hint
+        let foot_y = h - ui.px(36);
+        let hint_text = if focus_shots {
+            "[D-pad Trái/Phải] Chọn ảnh   •   [A] Phóng to ảnh   •   [D-pad Xuống] Bản tải   •   [B] Quay lại"
+        } else {
+            "[D-pad Lên/Xuống] Chọn bản tải   •   [D-pad Lên] Lên xem ảnh   •   [A] Tải về   •   [B] Quay lại"
+        };
+        ui.text(margin_x, foot_y, hint_text, 16, COLOR_DIM);
+    }
+
+    fn draw_fullscreen_screenshot(&self, ui: &mut Ui, item: &AppItem, d: &AppDetail, img_idx: usize) {
+        let (w, h) = (ui.w(), ui.h());
+        ui.background();
+
+        let num_shots = d.screenshots.len().min(4);
+        if let Some(su) = d.screenshots.get(img_idx) {
+            let full_key = format!("{}_full", su);
+            if let Some(cached_shot) = self.images.get(&full_key).or_else(|| self.images.get(su)) {
+                let ox = (w - cached_shot.w as i32) / 2;
+                let oy = (h - ui.px(44) - cached_shot.h as i32) / 2 + ui.px(8);
+                ui.image(ox, oy, cached_shot);
+                look::outline(ui, ox, oy, cached_shot.w as i32, cached_shot.h as i32, ui.px(6), ui.px(2), COLOR_RAISED, 0.9);
+            } else {
+                ui.text_center(w / 2, h / 2 - ui.px(20), "Đang tải ảnh chụp màn hình chất lượng cao...", 22, COLOR_TEXT);
+            }
+        }
+
+        // Bottom control bar
+        let bar_h = ui.px(44);
+        look::round(ui, 0, h - bar_h, w, bar_h, 0, COLOR_SURFACE, 1.0);
+        look::line_h(ui, 0, h - bar_h, w, COLOR_RAISED);
+
+        let title_str = format!("{} — Ảnh {}/{}", item.title, img_idx + 1, num_shots);
+        ui.text(ui.px(20), h - bar_h + ui.px(12), &title_str, 18, COLOR_ACCENT);
+
+        let nav_hint = "[D-pad Trái/Phải] Đổi ảnh   •   [B / A] Đóng xem ảnh";
+        let nw = ui.measure(nav_hint, 18);
+        ui.text(w - nw - ui.px(20), h - bar_h + ui.px(12), nav_hint, 18, COLOR_DIM);
     }
 
     fn draw_confirm_modal(&self, ui: &mut Ui, item_title: &str, option_title: &str, file_name: &str, size_str: &str) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = ui.px(780);
+        let mw = ui.px(740).min(w - ui.px(40));
         let mh = ui.px(380);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
@@ -892,7 +1181,7 @@ impl App {
         look::glow_round(ui, mx, my, mw, mh, ui.px(16), COLOR_ACCENT, 0.7);
         look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), COLOR_ACCENT, 1.0);
 
-        ui.text(mx + ui.px(36), my + ui.px(30), "XÁC NHẬN TẢI VỀ MÁY TRIMUI", 24, COLOR_ACCENT);
+        ui.text(mx + ui.px(36), my + ui.px(28), "XÁC NHẬN TẢI VỀ MÁY TRIMUI", 24, COLOR_ACCENT);
 
         let app_line = format!("Ứng dụng: {}", clip_text(ui, item_title, 22, mw - ui.px(80)));
         let opt_line = format!("Bản tải: {}", clip_text(ui, option_title, 20, mw - ui.px(80)));
@@ -900,25 +1189,25 @@ impl App {
         let sz_line = format!("Dung lượng: {}", size_str);
         let path_line = format!("Lưu vào: /mnt/SDCARD/Data/apk/{}", file_name);
 
-        ui.text(mx + ui.px(36), my + ui.px(80), &app_line, 22, COLOR_TEXT);
-        ui.text(mx + ui.px(36), my + ui.px(120), &opt_line, 20, COLOR_DIM);
-        ui.text(mx + ui.px(36), my + ui.px(160), &fn_line, 20, COLOR_YELLOW);
-        ui.text(mx + ui.px(36), my + ui.px(200), &sz_line, 20, COLOR_GREEN);
-        ui.text(mx + ui.px(36), my + ui.px(240), &path_line, 19, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(76), &app_line, 22, COLOR_TEXT);
+        ui.text(mx + ui.px(36), my + ui.px(114), &opt_line, 20, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(154), &fn_line, 20, COLOR_YELLOW);
+        ui.text(mx + ui.px(36), my + ui.px(194), &sz_line, 20, COLOR_GREEN);
+        ui.text(mx + ui.px(36), my + ui.px(234), &path_line, 19, COLOR_DIM);
 
-        // Buttons
+        // Action buttons
         let btn_y = my + mh - ui.px(64);
-        look::round(ui, mx + ui.px(36), btn_y, ui.px(280), ui.px(42), ui.px(8), COLOR_GREEN, 1.0);
-        ui.text_center(mx + ui.px(36) + ui.px(140), btn_y + ui.px(10), "[A] BẮT ĐẦU TẢI VỀ", 20, COLOR_INK);
+        look::round(ui, mx + ui.px(36), btn_y, ui.px(260), ui.px(42), ui.px(8), COLOR_GREEN, 1.0);
+        ui.text_center(mx + ui.px(36) + ui.px(130), btn_y + ui.px(10), "[A] BẮT ĐẦU TẢI", 20, COLOR_INK);
 
-        look::round(ui, mx + mw - ui.px(256), btn_y, ui.px(220), ui.px(42), ui.px(8), COLOR_RAISED, 1.0);
-        ui.text_center(mx + mw - ui.px(256) + ui.px(110), btn_y + ui.px(10), "[B] HỦY BỎ", 20, COLOR_TEXT);
+        look::round(ui, mx + mw - ui.px(236), btn_y, ui.px(200), ui.px(42), ui.px(8), COLOR_RAISED, 1.0);
+        ui.text_center(mx + mw - ui.px(236) + ui.px(100), btn_y + ui.px(10), "[B] HỦY BỎ", 20, COLOR_TEXT);
     }
 
     fn draw_downloading_modal(&self, ui: &mut Ui, item_title: &str, file_name: &str, p: &DownloadProgress) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = ui.px(820);
+        let mw = ui.px(780).min(w - ui.px(40));
         let mh = ui.px(360);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
@@ -947,26 +1236,25 @@ impl App {
             look::glow_round(ui, pb_x, pb_y, fill_w, pb_h, ui.px(6), COLOR_GREEN, 0.8);
         }
 
-        // Stats
-        let dl_mb = p.downloaded as f64 / 1_048_576.0;
-        let tot_mb = p.total as f64 / 1_048_576.0;
-        let speed_mb = p.speed as f64 / 1_048_576.0;
+        // Stats with exact human-readable units (KB, MB, GB)
+        let dl_str = format_bytes(p.downloaded);
+        let tot_str = if p.total > 0 { format_bytes(p.total) } else { "Đang tính...".into() };
+        let speed_str = format!("{}/s", format_bytes(p.speed));
 
         let stats_str = if p.total > 0 {
-            format!("{:.1} MB / {:.1} MB ({:.0}%)   •   {:.2} MB/s", dl_mb, tot_mb, p.percent * 100.0, speed_mb)
+            format!("{} / {} ({:.0}%)   •   {}", dl_str, tot_str, p.percent * 100.0, speed_str)
         } else {
-            format!("{:.1} MB đã tải   •   {:.2} MB/s", dl_mb, speed_mb)
+            format!("{} đã tải   •   {}", dl_str, speed_str)
         };
-        ui.text(mx + ui.px(36), my + ui.px(200), &stats_str, 20, COLOR_YELLOW);
+        ui.text(mx + ui.px(36), my + ui.px(198), &stats_str, 20, COLOR_YELLOW);
 
-        // Cancel button hint
         ui.text_center(w / 2, my + mh - ui.px(42), "Nhấn [B] hoặc [MENU] để hủy tải về", 19, COLOR_DIM);
     }
 
     fn draw_message_dialog(&self, ui: &mut Ui, title: &str, message: &str, is_error: bool) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = ui.px(740);
+        let mw = ui.px(720).min(w - ui.px(40));
         let mh = ui.px(340);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
@@ -992,7 +1280,7 @@ impl App {
 
     fn draw_footer(&self, ui: &mut Ui) {
         let (w, h) = (ui.w(), ui.h());
-        let fy = h - ui.px(42);
+        let fy = h - ui.px(40);
 
         let hint = match self.tab {
             CategoryTab::Downloaded => {
@@ -1004,11 +1292,16 @@ impl App {
         };
 
         look::line_h(ui, 0, h - ui.px(54), w, COLOR_RAISED);
-        ui.text(ui.px(30), fy, hint, 18, COLOR_DIM);
+        ui.text(ui.px(24), fy, hint, 18, COLOR_DIM);
 
-        if self.page > 1 {
-            let p_str = format!("Trang {}", self.page);
-            ui.text(w - ui.px(120), fy, &p_str, 18, COLOR_ACCENT);
+        if self.loading_more {
+            let loading_str = "Đang tải thêm trang...";
+            let lw = ui.measure(loading_str, 18);
+            ui.text(w - lw - ui.px(24), fy, loading_str, 18, COLOR_YELLOW);
+        } else if !self.items.is_empty() && self.tab != CategoryTab::Downloaded {
+            let p_str = format!("{} mục (Trang {})", self.items.len(), self.page);
+            let pw = ui.measure(&p_str, 18);
+            ui.text(w - pw - ui.px(24), fy, &p_str, 18, COLOR_ACCENT);
         }
     }
 }
@@ -1056,8 +1349,10 @@ fn main() {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
 
     let preview_out = value("--preview");
+    let preview_detail = value("--preview-detail");
+    let generate_demo = value("--generate-demo");
+    let preview_brick = args.iter().any(|a| a == "--brick");
 
-    // Resolve inbox destination
     let inbox_path = value("--inbox")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -1070,14 +1365,17 @@ fn main() {
 
     let _ = std::fs::create_dir_all(&inbox_path);
 
-    let screen = if preview_out.is_some() {
-        Screen::offscreen(1280, 720)
+    let screen = if preview_out.is_some() || preview_detail.is_some() || generate_demo.is_some() {
+        if preview_brick {
+            Screen::offscreen(1024, 768)
+        } else {
+            Screen::offscreen(1280, 720)
+        }
     } else {
         match Screen::open() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("Failed to open display (DRM / /dev/fb0): {}", e);
-                eprintln!("Falling back to 1280x720 offscreen memory mode");
+                eprintln!("Display fallback: {}", e);
                 Screen::offscreen(1280, 720)
             }
         }
@@ -1091,10 +1389,10 @@ fn main() {
         }
     };
 
+    let (tx, rx) = channel();
     let mut pads = Pads::scan();
-    let mut app = App::new(inbox_path);
+    let mut app = App::new(inbox_path, tx, rx);
 
-    // If preview mode, populate mock data and render once to file
     if let Some(out_path) = preview_out {
         app.items = vec![
             AppItem {
@@ -1103,6 +1401,7 @@ fn main() {
                 version: "v3.7".into(),
                 edition: "Full".into(),
                 url: "https://apkvision.org/games/action/darkwatch-135941/".into(),
+                icon_url: None,
             },
             AppItem {
                 id: "2".into(),
@@ -1110,6 +1409,7 @@ fn main() {
                 version: "v1.2.0 + MOD Menu".into(),
                 edition: "Full".into(),
                 url: "https://apkvision.org/games/action/hollow-knight-silksong-130787/".into(),
+                icon_url: None,
             },
             AppItem {
                 id: "3".into(),
@@ -1117,13 +1417,15 @@ fn main() {
                 version: "v1.84".into(),
                 edition: "Original".into(),
                 url: "https://apkvision.org/games/action/gta-san-andreas-definitive-115251/".into(),
+                icon_url: None,
             },
             AppItem {
                 id: "4".into(),
-                title: "Minecraft PE".into(),
-                version: "v1.21.0".into(),
+                title: "Hearts of Iron IV".into(),
+                version: "v1.1".into(),
                 edition: "Full".into(),
-                url: "https://apkvision.org/games/arcade/minecraft-pe-apk-55409/".into(),
+                url: "https://apkvision.org/games/hearts-of-iron-iv-135872/".into(),
+                icon_url: None,
             },
         ];
         app.draw(&mut ui);
@@ -1132,22 +1434,389 @@ fn main() {
         return;
     }
 
-    // Initial load
+    if let Some(out_path) = preview_detail {
+        let item = AppItem {
+            id: "1".into(),
+            title: "Darkwatch".into(),
+            version: "v3.7".into(),
+            edition: "Full Port".into(),
+            url: "https://apkvision.org/games/action/darkwatch-135941/".into(),
+            icon_url: None,
+        };
+        let detail = AppDetail {
+            title: "Darkwatch".into(),
+            version: "v3.7".into(),
+            developer: "High Moon Studios".into(),
+            category: "Android Port".into(),
+            description: "Unofficial port of Darkwatch for Android with touch controls.".into(),
+            icon_url: None,
+            screenshots: vec![
+                "mock_shot_1".into(),
+                "mock_shot_2".into(),
+                "mock_shot_3".into(),
+                "mock_shot_4".into(),
+            ],
+            options: vec![
+                DownloadOption {
+                    title: "Download APK · APKVision Server 1".into(),
+                    kind: "APK".into(),
+                    size: "51.91 MB".into(),
+                    size_bytes: 54431662,
+                    page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-apk/".into(),
+                    direct_url: None,
+                    filename: Some("Darkwatch-v3.7.apk".into()),
+                },
+                DownloadOption {
+                    title: "Download Game Data ISO Archive".into(),
+                    kind: "DATA/OBB".into(),
+                    size: "7.83 GB".into(),
+                    size_bytes: 8407421747,
+                    page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-data/".into(),
+                    direct_url: None,
+                    filename: Some("Darkwatch-Data.rar".into()),
+                },
+                DownloadOption {
+                    title: "Download Touch Controls Patch".into(),
+                    kind: "MOD APK".into(),
+                    size: "12.4 MB".into(),
+                    size_bytes: 13002342,
+                    page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-mod/".into(),
+                    direct_url: None,
+                    filename: Some("Darkwatch-TouchFix.apk".into()),
+                },
+            ],
+        };
+        app.mode = ScreenMode::Detail {
+            item,
+            detail: Some(detail),
+            sel_option: 0,
+            sel_screenshot: 0,
+            focus_shots: false,
+            fullscreen_shot: false,
+            loading: false,
+        };
+        app.draw(&mut ui);
+        write_ppm(&ui.screen, &out_path);
+        println!("Detail preview saved to {}", out_path);
+        return;
+    }
+
+    if let Some(demo_dir) = generate_demo {
+        let _ = std::fs::create_dir_all(&demo_dir);
+        let mut frame_idx = 0;
+
+        let icon_img = crate::kit::png::decode(include_bytes!("../assets/icon.png"))
+            .map(|im| im.resized(72, 72));
+        if let Some(ic) = icon_img {
+            app.images.insert("darkwatch_icon".into(), ic);
+        }
+
+        // Generate 4 mock screenshots with distinct colors & lighting
+        for s in 1..=4 {
+            let (w, h) = (960, 540);
+            let mut rgba = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let ty = y as f32 / h as f32;
+                for x in 0..w {
+                    let tx = x as f32 / w as f32;
+                    let (r, g, b) = match s {
+                        1 => ( (25.0 + 90.0 * (1.0 - ty) + 35.0 * tx) as u8, (15.0 + 20.0 * ty) as u8, (35.0 + 60.0 * ty) as u8 ),
+                        2 => ( (45.0 + 130.0 * (1.0 - ty)) as u8, (25.0 + 30.0 * tx) as u8, 25 ),
+                        3 => ( 25, (35.0 + 80.0 * ty) as u8, (70.0 + 90.0 * (1.0 - tx)) as u8 ),
+                        _ => ( (80.0 * tx) as u8, (35.0 + 50.0 * ty) as u8, (90.0 + 50.0 * (1.0 - ty)) as u8 ),
+                    };
+                    let o = (y * w + x) * 4;
+                    rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = 255;
+                }
+            }
+            let full = Image { w, h, rgba };
+            let thumb = full.resized(280, 158);
+            app.images.insert(format!("shot_{}", s), full.clone());
+            app.images.insert(format!("shot_{}_full", s), full);
+            app.images.insert(format!("shot_{}_thumb", s), thumb);
+        }
+
+        let item = AppItem {
+            id: "1".into(),
+            title: "Darkwatch".into(),
+            version: "v3.7".into(),
+            edition: "Full Port".into(),
+            url: "https://apkvision.org/games/action/darkwatch-135941/".into(),
+            icon_url: Some("darkwatch_icon".into()),
+        };
+        let detail = AppDetail {
+            title: "Darkwatch".into(),
+            version: "v3.7".into(),
+            developer: "High Moon Studios".into(),
+            category: "Android Port".into(),
+            description: "Unofficial port of Darkwatch for Android with touch controls.".into(),
+            icon_url: Some("darkwatch_icon".into()),
+            screenshots: vec!["shot_1".into(), "shot_2".into(), "shot_3".into(), "shot_4".into()],
+            options: vec![
+                DownloadOption {
+                    title: "Download APK · APKVision Server 1".into(),
+                    kind: "APK".into(),
+                    size: "51.91 MB".into(),
+                    size_bytes: 54431662,
+                    page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-apk/".into(),
+                    direct_url: None,
+                    filename: Some("Darkwatch-Android-v3.7-full-apkvision.apk".into()),
+                },
+                DownloadOption {
+                    title: "Download Game Data ISO Archive".into(),
+                    kind: "DATA/OBB".into(),
+                    size: "7.83 GB".into(),
+                    size_bytes: 8407421747,
+                    page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-data/".into(),
+                    direct_url: None,
+                    filename: Some("Darkwatch-Data.rar".into()),
+                },
+                DownloadOption {
+                    title: "Download Touch Controls Patch".into(),
+                    kind: "MOD APK".into(),
+                    size: "12.4 MB".into(),
+                    size_bytes: 13002342,
+                    page_url: "https://apkvision.org/games/action/darkwatch-135941/download/v3.7-mod/".into(),
+                    direct_url: None,
+                    filename: Some("Darkwatch-TouchFix.apk".into()),
+                },
+            ],
+        };
+
+        app.items = vec![
+            item.clone(),
+            AppItem {
+                id: "2".into(),
+                title: "Hollow Knight: Silksong".into(),
+                version: "v1.2.0 + MOD Menu".into(),
+                edition: "Full".into(),
+                url: "https://apkvision.org/games/action/hollow-knight-silksong-130787/".into(),
+                icon_url: None,
+            },
+            AppItem {
+                id: "3".into(),
+                title: "GTA: San Andreas – Definitive".into(),
+                version: "v1.84".into(),
+                edition: "Original".into(),
+                url: "https://apkvision.org/games/action/gta-san-andreas-definitive-115251/".into(),
+                icon_url: None,
+            },
+            AppItem {
+                id: "4".into(),
+                title: "Hearts of Iron IV".into(),
+                version: "v1.1".into(),
+                edition: "Full".into(),
+                url: "https://apkvision.org/games/hearts-of-iron-iv-135872/".into(),
+                icon_url: None,
+            },
+        ];
+
+        let mut save_frame = |app: &mut App, ui: &mut Ui, count: usize| {
+            for _ in 0..count {
+                app.draw(ui);
+                let fp = format!("{}/frame_{:04}.ppm", demo_dir, frame_idx);
+                write_ppm(&ui.screen, &fp);
+                frame_idx += 1;
+            }
+        };
+
+        // Scene 1: Catalog
+        app.mode = ScreenMode::Catalog;
+        app.tab = CategoryTab::Games;
+        app.sel_idx = 0;
+        app.page = 1;
+        save_frame(&mut app, &mut ui, 10);
+
+        app.sel_idx = 1;
+        save_frame(&mut app, &mut ui, 6);
+
+        app.sel_idx = 2;
+        save_frame(&mut app, &mut ui, 6);
+
+        app.sel_idx = 3;
+        save_frame(&mut app, &mut ui, 6);
+
+        // Lazy load next page demonstration:
+        app.loading_more = true;
+        save_frame(&mut app, &mut ui, 8);
+
+        app.items.extend(vec![
+            AppItem {
+                id: "5".into(),
+                title: "Dragon Ball: Raging Blast 2".into(),
+                version: "v2.0".into(),
+                edition: "Full".into(),
+                url: "https://apkvision.org/games/action/db-raging-blast-2/".into(),
+                icon_url: None,
+            },
+            AppItem {
+                id: "6".into(),
+                title: "Midnight Club 3: DUB Edition".into(),
+                version: "v1.0.4".into(),
+                edition: "Remix".into(),
+                url: "https://apkvision.org/ports/midnight-club-3-dub-edition-remix-132049/".into(),
+                icon_url: None,
+            },
+            AppItem {
+                id: "7".into(),
+                title: "Sonic Adventure 2".into(),
+                version: "v1.1".into(),
+                edition: "Port".into(),
+                url: "https://apkvision.org/ports/sonic-adventure-2/".into(),
+                icon_url: None,
+            },
+            AppItem {
+                id: "8".into(),
+                title: "Need for Speed: Most Wanted".into(),
+                version: "v1.3.128".into(),
+                edition: "Full".into(),
+                url: "https://apkvision.org/games/racing/nfs-most-wanted/".into(),
+                icon_url: None,
+            },
+        ]);
+        app.page = 2;
+        app.loading_more = false;
+        app.sel_idx = 4;
+        save_frame(&mut app, &mut ui, 12);
+
+        // Scroll back to Darkwatch to enter detail
+        app.sel_idx = 0;
+        app.scroll_offset = 0;
+        save_frame(&mut app, &mut ui, 8);
+
+        // Scene 2: Detail View
+        app.mode = ScreenMode::Detail {
+            item: item.clone(),
+            detail: Some(detail.clone()),
+            sel_option: 0,
+            sel_screenshot: 0,
+            focus_shots: false,
+            fullscreen_shot: false,
+            loading: false,
+        };
+        save_frame(&mut app, &mut ui, 16);
+
+        // Scene 3: Screenshot Gallery
+        if let ScreenMode::Detail { focus_shots, .. } = &mut app.mode {
+            *focus_shots = true;
+        }
+        save_frame(&mut app, &mut ui, 8);
+
+        if let ScreenMode::Detail { sel_screenshot, .. } = &mut app.mode {
+            *sel_screenshot = 1;
+        }
+        save_frame(&mut app, &mut ui, 8);
+
+        // Scene 4: Fullscreen Screenshot 1
+        if let ScreenMode::Detail { fullscreen_shot, .. } = &mut app.mode {
+            *fullscreen_shot = true;
+        }
+        save_frame(&mut app, &mut ui, 16);
+
+        // Fullscreen Screenshot 2
+        if let ScreenMode::Detail { sel_screenshot, .. } = &mut app.mode {
+            *sel_screenshot = 2;
+        }
+        save_frame(&mut app, &mut ui, 16);
+
+        // Return to Detail
+        if let ScreenMode::Detail { fullscreen_shot, focus_shots, .. } = &mut app.mode {
+            *fullscreen_shot = false;
+            *focus_shots = false;
+        }
+        save_frame(&mut app, &mut ui, 10);
+
+        // Scene 5: Confirm Download Modal
+        let opt0 = &detail.options[0];
+        app.mode = ScreenMode::ConfirmDownload {
+            item_title: item.title.clone(),
+            option_title: opt0.title.clone(),
+            direct_url: "https://dl.apkvision.org/darkwatch/Darkwatch-Android-v3.7-full-apkvision.apk".into(),
+            file_name: opt0.filename.clone().unwrap(),
+            size_str: opt0.size.clone(),
+            size_bytes: opt0.size_bytes,
+        };
+        save_frame(&mut app, &mut ui, 20);
+
+        // Scene 6: Live Download Progress
+        let total_b = opt0.size_bytes;
+        for pct in [0.08, 0.22, 0.45, 0.68, 0.88, 1.0] {
+            let dl = (total_b as f64 * pct) as u64;
+            app.mode = ScreenMode::Downloading {
+                item_title: item.title.clone(),
+                file_name: opt0.filename.clone().unwrap(),
+                progress: DownloadProgress {
+                    file_name: opt0.filename.clone().unwrap(),
+                    downloaded: dl,
+                    total: total_b,
+                    speed: 3_800_000,
+                    percent: pct as f32,
+                    done: pct >= 1.0,
+                    error: None,
+                },
+                stop_signal: Arc::new(AtomicBool::new(false)),
+            };
+            save_frame(&mut app, &mut ui, 8);
+        }
+
+        // Scene 7: Download Complete
+        app.mode = ScreenMode::Message {
+            title: "Tải thành công!".into(),
+            message: format!("File đã được lưu vào:\n/mnt/SDCARD/Data/apk/{}\n\nBạn có thể mở ứng dụng 'APK Installer' để cài đặt.", opt0.filename.as_ref().unwrap()),
+            is_error: false,
+        };
+        save_frame(&mut app, &mut ui, 20);
+
+        // Scene 8: Downloaded Tab
+        app.tab = CategoryTab::Downloaded;
+        app.mode = ScreenMode::Catalog;
+        app.downloaded_files = vec![
+            DownloadedFile {
+                name: "Darkwatch-Android-v3.7-full-apkvision.apk".into(),
+                path: PathBuf::from("/mnt/SDCARD/Data/apk/Darkwatch-Android-v3.7-full-apkvision.apk"),
+                bytes: 54431662,
+            },
+            DownloadedFile {
+                name: "HollowKnight-v1.2.0.apk".into(),
+                path: PathBuf::from("/mnt/SDCARD/Data/apk/HollowKnight-v1.2.0.apk"),
+                bytes: 1986422374,
+            },
+            DownloadedFile {
+                name: "GrandTheftAuto-v1.84.xapk".into(),
+                path: PathBuf::from("/mnt/SDCARD/Data/apk/GrandTheftAuto-v1.84.xapk"),
+                bytes: 2587600000,
+            },
+        ];
+        app.sel_download_idx = 0;
+        save_frame(&mut app, &mut ui, 22);
+
+        // Scene 9: Virtual Keyboard
+        app.mode = ScreenMode::Keyboard;
+        app.kb.reset("");
+        for ch in "DARKWATCH".chars() {
+            app.kb.text.push(ch);
+            save_frame(&mut app, &mut ui, 3);
+        }
+        save_frame(&mut app, &mut ui, 14);
+
+        println!("Demo generated {} frames in {}", frame_idx, demo_dir);
+        return;
+    }
+
     app.load_catalog();
 
     let mut keys = Vec::with_capacity(32);
 
     loop {
-        // Pump background tasks
         app.pump();
 
-        // Poll inputs
         keys.clear();
         pads.poll(&mut keys);
 
+        let is_wide = ui.w() >= 980;
         let mut exit = false;
         for k in keys.drain(..) {
-            if app.handle_key(k) {
+            if app.handle_key(k, is_wide) {
                 exit = true;
                 break;
             }
@@ -1157,10 +1826,26 @@ fn main() {
             break;
         }
 
-        // Render frame
         app.draw(&mut ui);
         ui.screen.present();
 
-        std::thread::sleep(Duration::from_millis(16)); // ~60 FPS
+        if Path::new("/tmp/apkvision_shot").exists() {
+            let _ = std::fs::remove_file("/tmp/apkvision_shot");
+            write_ppm(&ui.screen, "/tmp/apkvision_screen.ppm");
+        }
+
+        if Path::new("/tmp/apkvision_key").exists() {
+            if let Ok(key_str) = std::fs::read_to_string("/tmp/apkvision_key") {
+                let _ = std::fs::remove_file("/tmp/apkvision_key");
+                if let Ok(code) = key_str.trim().parse::<u16>() {
+                    let k = Key { code, down: true, repeat: false };
+                    if app.handle_key(k, is_wide) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(16));
     }
 }

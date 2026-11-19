@@ -2,6 +2,7 @@
 //! non-interlaced. Output is straight (non-premultiplied) RGBA. Anything else returns None.
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
+#[derive(Clone)]
 pub struct Image { pub w: usize, pub h: usize, pub rgba: Vec<u8> }
 
 fn be32(b: &[u8]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }

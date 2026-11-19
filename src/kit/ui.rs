@@ -21,20 +21,12 @@ pub struct Ui { pub screen: Screen, text: Text, pub s: f32, pub wide: bool }
 impl Ui {
     pub fn new(screen: Screen) -> Result<Ui, String> {
         let text = Text::new(screen.channel_offsets())?;
-        // Landscape screens use the 1280x720 design; portrait/narrow ones a 720-wide stacked one.
         let (w, h) = (screen.width as f32, screen.height as f32);
-        let mut wide = w >= h * 1.3;
-        let mut s = if wide { (h / 720.0).min(w / 1280.0) } else { (w / 720.0).min(h / 1280.0) };
-        // With the panel's size known, a design pixel has the same physical size everywhere: the size it has
-        // on the Smart Pro (1280x720 on 4.96", 296 dpi), at least 560 design pixels tall; the two-column
-        // design when that leaves it 1100 wide (a 3.2" 1024x768 Brick: one column, larger than by resolution).
-        if w >= h {
-            if let Some(inches) = screen.diagonal_inches() {
-                let dpi = (w * w + h * h).sqrt() / inches;
-                s = (dpi / 296.0).min(h / 560.0).max(0.5);
-                wide = w / s >= 1100.0;
-            }
-        }
+        let wide = w >= h * 1.25;
+        // Landscape screens scale the 1280x720 design to fit width & height cleanly.
+        // TrimUI Smart Pro (1280x720) -> s = 1.0
+        // TrimUI Brick (1024x768)     -> s = 1024/1280 = 0.80
+        let s = if wide { (w / 1280.0).min(h / 720.0) } else { (w / 720.0).min(h / 1280.0) };
         Ok(Ui { screen, text, s, wide })
     }
     pub fn w(&self) -> i32 { self.screen.width as i32 }
