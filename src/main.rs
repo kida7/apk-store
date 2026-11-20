@@ -163,6 +163,7 @@ struct App {
     kb: VirtualKeyboard,
     downloaded_files: Vec<DownloadedFile>,
     sel_download_idx: usize,
+    download_scroll_offset: usize,
     mode: ScreenMode,
     rx: Option<Receiver<WorkerMsg>>,
     tx: std::sync::mpsc::Sender<WorkerMsg>,
@@ -193,6 +194,7 @@ impl App {
             kb: VirtualKeyboard::new(),
             downloaded_files: Vec::new(),
             sel_download_idx: 0,
+            download_scroll_offset: 0,
             mode: ScreenMode::Catalog,
             rx: Some(rx),
             tx,
@@ -205,6 +207,14 @@ impl App {
             view_pan_x: 0.0,
             view_pan_y: 0.0,
         }
+    }
+
+    fn catalog_visible_rows(&self, cols: usize) -> usize {
+        if cols == 1 { 4 } else { 5 }
+    }
+
+    fn downloaded_visible_rows(&self, cols: usize) -> usize {
+        if cols == 1 { 9 } else { 10 }
     }
 
     fn toast(&mut self, text: &str) {
@@ -230,6 +240,9 @@ impl App {
         self.downloaded_files = list;
         if self.sel_download_idx >= self.downloaded_files.len() {
             self.sel_download_idx = self.downloaded_files.len().saturating_sub(1);
+        }
+        if self.download_scroll_offset >= self.downloaded_files.len() {
+            self.download_scroll_offset = self.downloaded_files.len().saturating_sub(1);
         }
     }
 
@@ -784,7 +797,7 @@ impl App {
                     BTN_Y => self.load_catalog(),
                     _ => {
                         if self.tab == CategoryTab::Downloaded {
-                            self.handle_downloaded_nav(key.code);
+                            self.handle_downloaded_nav(key.code, cols);
                         } else {
                             self.handle_catalog_nav(key.code, cols);
                         }
@@ -803,6 +816,8 @@ impl App {
         self.page = 1;
         self.sel_idx = 0;
         self.scroll_offset = 0;
+        self.sel_download_idx = 0;
+        self.download_scroll_offset = 0;
         self.load_catalog();
     }
 
@@ -813,6 +828,8 @@ impl App {
         self.page = 1;
         self.sel_idx = 0;
         self.scroll_offset = 0;
+        self.sel_download_idx = 0;
+        self.download_scroll_offset = 0;
         self.load_catalog();
     }
 
@@ -867,7 +884,7 @@ impl App {
         }
 
         let row = self.sel_idx / cols;
-        let visible_rows = if cols == 1 { 4 } else { 3 };
+        let visible_rows = self.catalog_visible_rows(cols);
         if row < self.scroll_offset {
             self.scroll_offset = row;
         } else if row >= self.scroll_offset + visible_rows {
@@ -890,7 +907,7 @@ impl App {
 
         let cols = cols.max(1);
         let start_row = self.scroll_offset;
-        let visible_rows = 5;
+        let visible_rows = self.catalog_visible_rows(cols);
         let lookahead_rows = 4;
         let lookbehind_rows = 2;
 
@@ -943,7 +960,7 @@ impl App {
         }
     }
 
-    fn handle_downloaded_nav(&mut self, code: u16) {
+    fn handle_downloaded_nav(&mut self, code: u16, cols: usize) {
         let n = self.downloaded_files.len();
         if n == 0 { return; }
 
@@ -964,6 +981,13 @@ impl App {
                 };
             }
             _ => {}
+        }
+
+        let visible_rows = self.downloaded_visible_rows(cols);
+        if self.sel_download_idx < self.download_scroll_offset {
+            self.download_scroll_offset = self.sel_download_idx;
+        } else if self.sel_download_idx >= self.download_scroll_offset + visible_rows {
+            self.download_scroll_offset = self.sel_download_idx + 1 - visible_rows;
         }
     }
 
@@ -1093,9 +1117,11 @@ impl App {
         // 2 columns on TrimUI Smart Pro (1280x720 16:9)
         let cols = ui.cols() as i32;
         let gap_x = ui.px(14);
-        let col_w = (w - margin_x * 2 - (cols - 1) * gap_x) / cols;
+        let scrollbar_reserve = ui.px(14);
+        let col_w = (w - margin_x * 2 - scrollbar_reserve - (cols - 1) * gap_x) / cols;
         let card_h = if ui.is_brick { ui.px(118) } else { ui.px(102) };
         let gap_y = if ui.is_brick { ui.px(12) } else { ui.px(10) };
+        let row_slot = card_h + gap_y;
 
         let title_font = if ui.is_brick { 28 } else { 24 };
         let ver_font = if ui.is_brick { 22 } else { 19 };
@@ -1103,11 +1129,11 @@ impl App {
         let icon_sz = if ui.is_brick { ui.px(80) } else { ui.px(72) };
 
         let start_row = self.scroll_offset;
-        let rows_to_draw = ((bottom_y - top_y) / (card_h + gap_y)).max(1) as usize;
+        let rows_to_draw = self.catalog_visible_rows(ui.cols());
 
         for r in 0..rows_to_draw {
             let row_idx = start_row + r;
-            let cy = top_y + r as i32 * (card_h + gap_y);
+            let cy = top_y + r as i32 * row_slot;
             if cy + card_h > bottom_y { break; }
 
             for c in 0..cols {
@@ -1172,6 +1198,12 @@ impl App {
                 }
             }
         }
+
+        // Draw scrollbar for the virtualized catalog list
+        let total_items = self.items.len();
+        let total_rows = (total_items + cols as usize - 1) / cols as usize;
+        let track_h = bottom_y - top_y;
+        look::scrollbar(ui, w - ui.px(16), top_y, track_h, start_row, rows_to_draw, total_rows);
     }
 
     fn draw_downloaded_list(&self, ui: &mut Ui) {
@@ -1186,18 +1218,24 @@ impl App {
         }
 
         let margin_x = ui.px(24);
-        let row_w = w - margin_x * 2;
+        let scrollbar_reserve = ui.px(14);
+        let row_w = w - margin_x * 2 - scrollbar_reserve;
         let row_h = if ui.is_brick { ui.px(58) } else { ui.px(50) };
         let gap = ui.px(8);
+        let slot_h = row_h + gap;
+        let rows_to_draw = self.downloaded_visible_rows(ui.cols());
 
         let name_font = if ui.is_brick { 24 } else { 21 };
         let badge_font = if ui.is_brick { 20 } else { 18 };
         let size_font = if ui.is_brick { 22 } else { 19 };
 
-        for (i, file) in self.downloaded_files.iter().enumerate().take(9) {
-            let ry = top_y + i as i32 * (row_h + gap);
-            if ry + row_h > bottom_y { break; }
-            let is_sel = i == self.sel_download_idx;
+        let start_idx = self.download_scroll_offset;
+        let end_idx = (start_idx + rows_to_draw).min(self.downloaded_files.len());
+
+        for (row_pos, idx) in (start_idx..end_idx).enumerate() {
+            let file = &self.downloaded_files[idx];
+            let ry = top_y + row_pos as i32 * slot_h;
+            let is_sel = idx == self.sel_download_idx;
 
             let fill = if is_sel { COLOR_RAISED } else { COLOR_SURFACE };
             look::round(ui, margin_x, ry, row_w, row_h, ui.px(8), fill, 1.0);
@@ -1220,6 +1258,10 @@ impl App {
             let sw = ui.measure(&sz_str, size_font);
             ui.text(margin_x + row_w - sw - ui.px(18), ry + (row_h - size_font) / 2 - ui.px(1), &sz_str, size_font, COLOR_YELLOW);
         }
+
+        // Draw scrollbar for downloaded files list
+        let track_h = bottom_y - top_y;
+        look::scrollbar(ui, w - ui.px(16), top_y, track_h, start_idx, rows_to_draw, self.downloaded_files.len());
     }
 
     fn draw_detail_view(&self, ui: &mut Ui, item: &AppItem, detail: Option<&AppDetail>, sel_option: usize, sel_screenshot: usize, focus_shots: bool, show_desc_modal: bool, desc_scroll: usize, loading: bool) {
@@ -2606,5 +2648,47 @@ mod tests {
         assert_eq!(lines[0], "First paragraph line.");
         assert_eq!(lines[1], "");
         assert!(lines[2].contains("Second paragraph"));
+    }
+
+    #[test]
+    fn test_downloaded_virtualized_scrolling() {
+        let mut app = make_test_app();
+        app.tab = CategoryTab::Downloaded;
+        for i in 0..25 {
+            app.downloaded_files.push(DownloadedFile {
+                name: format!("app_{:02}.apk", i),
+                path: PathBuf::from(format!("/tmp/app_{:02}.apk", i)),
+                bytes: 1024 * 1024 * (i as u64 + 1),
+            });
+        }
+
+        assert_eq!(app.sel_download_idx, 0);
+        assert_eq!(app.download_scroll_offset, 0);
+
+        // Move down past visible rows (cols = 1, visible_rows = 9)
+        for _ in 0..12 {
+            app.handle_downloaded_nav(KEY_DOWN, 1);
+        }
+        assert_eq!(app.sel_download_idx, 12);
+        // With 9 visible rows, selecting item 12 must cause window to slide to offset 4 (12 + 1 - 9)
+        assert_eq!(app.download_scroll_offset, 4, "Window must slide so item 12 is within the 9 visible rows");
+
+        // Move back up
+        for _ in 0..4 {
+            app.handle_downloaded_nav(KEY_UP, 1);
+        }
+        assert_eq!(app.sel_download_idx, 8);
+        assert_eq!(app.download_scroll_offset, 4, "Item 8 is still within [4..13], so offset stays 4");
+
+        // Move up past top of window
+        for _ in 0..3 {
+            app.handle_downloaded_nav(KEY_UP, 1);
+        }
+        assert_eq!(app.sel_download_idx, 5);
+        app.handle_downloaded_nav(KEY_UP, 1);
+        assert_eq!(app.sel_download_idx, 4);
+        app.handle_downloaded_nav(KEY_UP, 1);
+        assert_eq!(app.sel_download_idx, 3);
+        assert_eq!(app.download_scroll_offset, 3, "Window slides up to keep item 3 visible");
     }
 }
