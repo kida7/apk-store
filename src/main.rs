@@ -113,6 +113,8 @@ enum ScreenMode {
         sel_screenshot: usize,
         focus_shots: bool,
         fullscreen_shot: bool,
+        show_desc_modal: bool,
+        desc_scroll: usize,
         loading: bool,
     },
     ConfirmDownload {
@@ -318,6 +320,8 @@ impl App {
             sel_screenshot: 0,
             focus_shots: false,
             fullscreen_shot: false,
+            show_desc_modal: false,
+            desc_scroll: 0,
             loading: true,
         };
 
@@ -614,7 +618,7 @@ impl App {
                 return false;
             }
 
-            ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, loading } => {
+            ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, show_desc_modal, desc_scroll, loading } => {
                 if *loading {
                     if key.code == BTN_B { self.mode = ScreenMode::Catalog; }
                     return false;
@@ -622,6 +626,28 @@ impl App {
                 if let Some(d) = detail {
                     let num_opts = d.options.len();
                     let num_shots = d.screenshots.len().min(4);
+
+                    if *show_desc_modal {
+                        match key.code {
+                            KEY_UP => {
+                                if *desc_scroll > 0 { *desc_scroll -= 1; }
+                            }
+                            KEY_DOWN => {
+                                *desc_scroll += 1;
+                            }
+                            BTN_L1 | BTN_L2 => {
+                                *desc_scroll = desc_scroll.saturating_sub(5);
+                            }
+                            BTN_R1 | BTN_R2 => {
+                                *desc_scroll += 5;
+                            }
+                            BTN_B | BTN_A | BTN_Y | BTN_X | BTN_MENU => {
+                                *show_desc_modal = false;
+                            }
+                            _ => {}
+                        }
+                        return false;
+                    }
 
                     if *fullscreen_shot {
                         match key.code {
@@ -730,6 +756,10 @@ impl App {
                                 let it = item.title.clone();
                                 self.resolve_and_confirm(it, opt);
                             }
+                        }
+                        BTN_Y | BTN_X => {
+                            *show_desc_modal = true;
+                            *desc_scroll = 0;
                         }
                         BTN_B => {
                             self.mode = ScreenMode::Catalog;
@@ -953,14 +983,14 @@ impl App {
         } else {
             match &self.mode {
                 ScreenMode::Catalog => unreachable!(),
-                ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, loading } => {
+                ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, show_desc_modal, desc_scroll, loading } => {
                 if *fullscreen_shot {
                     if let Some(d) = detail.as_ref() {
                         self.draw_fullscreen_screenshot(ui, item, d, *sel_screenshot);
                     }
                 } else {
                     self.draw_header(ui);
-                    self.draw_detail_view(ui, item, detail.as_ref(), *sel_option, *sel_screenshot, *focus_shots, *loading);
+                    self.draw_detail_view(ui, item, detail.as_ref(), *sel_option, *sel_screenshot, *focus_shots, *show_desc_modal, *desc_scroll, *loading);
                 }
             }
             ScreenMode::ConfirmDownload { item_title, option_title, file_name, size_str, .. } => {
@@ -996,49 +1026,51 @@ impl App {
 
     fn draw_header(&self, ui: &mut Ui) {
         let w = ui.w();
-        let header_h = if ui.is_brick { ui.px(68) } else { ui.px(64) };
+        let header_h = if ui.is_brick { ui.px(74) } else { ui.px(68) };
 
         look::round(ui, 0, 0, w, header_h, 0, COLOR_SURFACE, 1.0);
         look::line_h(ui, 0, header_h, w, COLOR_RAISED);
 
         // Logo text
-        let logo_sz = if ui.is_brick { 25 } else { 24 };
-        ui.text(ui.px(20), ui.px(18), "APKVision", logo_sz, COLOR_ACCENT);
-        ui.text(if ui.is_brick { ui.px(144) } else { ui.px(135) }, ui.px(20), "Store", if ui.is_brick { 22 } else { 21 }, COLOR_TEXT);
+        let logo_sz = if ui.is_brick { 34 } else { 30 };
+        let store_sz = if ui.is_brick { 26 } else { 24 };
+        ui.text(ui.px(20), if ui.is_brick { ui.px(16) } else { ui.px(15) }, "APKVision", logo_sz, COLOR_ACCENT);
+        let store_x = ui.measure("APKVision", logo_sz) + ui.px(26);
+        ui.text(store_x, if ui.is_brick { ui.px(18) } else { ui.px(17) }, "Store", store_sz, COLOR_TEXT);
 
         // Category Tabs
-        let mut tab_x = if ui.is_brick { ui.px(220) } else { ui.px(205) };
-        let tab_font = if ui.is_brick { 20 } else { 18 };
-        let tab_h = if ui.is_brick { ui.px(38) } else { ui.px(36) };
+        let mut tab_x = store_x + ui.measure("Store", store_sz) + ui.px(28);
+        let tab_font = if ui.is_brick { 24 } else { 21 };
+        let tab_h = if ui.is_brick { ui.px(44) } else { ui.px(40) };
+        let tab_y = (header_h - tab_h) / 2;
 
         for tab in TABS {
             let is_sel = *tab == self.tab;
-            let tw = ui.measure(tab.label(), tab_font) + ui.px(16);
-            let tab_y = ui.px(14);
+            let tw = ui.measure(tab.label(), tab_font) + ui.px(20);
 
             if is_sel {
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), COLOR_ACCENT, 1.0);
-                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), tab_font, COLOR_INK);
+                ui.text_center(tab_x + tw / 2, tab_y + (tab_h - tab_font) / 2 - ui.px(1), tab.label(), tab_font, COLOR_INK);
             } else {
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), COLOR_RAISED, 0.6);
-                ui.text_center(tab_x + tw / 2, tab_y + ui.px(7), tab.label(), tab_font, COLOR_DIM);
+                ui.text_center(tab_x + tw / 2, tab_y + (tab_h - tab_font) / 2 - ui.px(1), tab.label(), tab_font, COLOR_DIM);
             }
-            tab_x += tw + ui.px(6);
+            tab_x += tw + ui.px(8);
         }
 
         // Search query indicator on right
         if !self.search_query.is_empty() && self.tab == CategoryTab::Search {
             let q_str = format!("\"{}\"", self.search_query);
-            let qw = ui.measure(&q_str, 18) + ui.px(16);
+            let qw = ui.measure(&q_str, 20) + ui.px(18);
             let qx = w - qw - ui.px(16);
-            look::round(ui, qx, ui.px(14), qw, tab_h, ui.px(6), COLOR_RAISED, 0.9);
-            ui.text(qx + ui.px(8), ui.px(20), &q_str, 18, COLOR_YELLOW);
+            look::round(ui, qx, tab_y, qw, tab_h, ui.px(6), COLOR_RAISED, 0.9);
+            ui.text(qx + ui.px(8), tab_y + ui.px(8), &q_str, 20, COLOR_YELLOW);
         }
     }
 
     fn draw_catalog_grid(&self, ui: &mut Ui) {
         let (w, h) = (ui.w(), ui.h());
-        let top_y = if ui.is_brick { ui.px(78) } else { ui.px(74) };
+        let top_y = if ui.is_brick { ui.px(84) } else { ui.px(78) };
         let bottom_y = h - ui.px(54);
 
         if self.loading {
@@ -1062,12 +1094,12 @@ impl App {
         let cols = ui.cols() as i32;
         let gap_x = ui.px(14);
         let col_w = (w - margin_x * 2 - (cols - 1) * gap_x) / cols;
-        let card_h = if ui.is_brick { ui.px(114) } else { ui.px(98) };
+        let card_h = if ui.is_brick { ui.px(118) } else { ui.px(102) };
         let gap_y = if ui.is_brick { ui.px(12) } else { ui.px(10) };
 
-        let title_font = if ui.is_brick { 26 } else { 21 };
-        let ver_font = if ui.is_brick { 21 } else { 17 };
-        let ed_font = if ui.is_brick { 18 } else { 15 };
+        let title_font = if ui.is_brick { 28 } else { 24 };
+        let ver_font = if ui.is_brick { 22 } else { 19 };
+        let ed_font = if ui.is_brick { 20 } else { 17 };
         let icon_sz = if ui.is_brick { ui.px(80) } else { ui.px(72) };
 
         let start_row = self.scroll_offset;
@@ -1145,20 +1177,24 @@ impl App {
     fn draw_downloaded_list(&self, ui: &mut Ui) {
         let (w, h) = (ui.w(), ui.h());
         let top_y = ui.px(80);
-        let bottom_y = h - ui.px(60);
+        let bottom_y = h - ui.px(64);
 
         if self.downloaded_files.is_empty() {
             let empty_msg = format!("Chưa có file nào trong thư mục:\n{}", self.inbox.display());
-            ui.text_center(w / 2, h / 2 - ui.px(20), &empty_msg, 22, COLOR_DIM);
+            ui.text_center(w / 2, h / 2 - ui.px(20), &empty_msg, 24, COLOR_DIM);
             return;
         }
 
-        let margin_x = ui.px(30);
+        let margin_x = ui.px(24);
         let row_w = w - margin_x * 2;
-        let row_h = ui.px(54);
+        let row_h = if ui.is_brick { ui.px(58) } else { ui.px(50) };
         let gap = ui.px(8);
 
-        for (i, file) in self.downloaded_files.iter().enumerate().take(8) {
+        let name_font = if ui.is_brick { 24 } else { 21 };
+        let badge_font = if ui.is_brick { 20 } else { 18 };
+        let size_font = if ui.is_brick { 22 } else { 19 };
+
+        for (i, file) in self.downloaded_files.iter().enumerate().take(9) {
             let ry = top_y + i as i32 * (row_h + gap);
             if ry + row_h > bottom_y { break; }
             let is_sel = i == self.sel_download_idx;
@@ -1166,21 +1202,27 @@ impl App {
             let fill = if is_sel { COLOR_RAISED } else { COLOR_SURFACE };
             look::round(ui, margin_x, ry, row_w, row_h, ui.px(8), fill, 1.0);
             if is_sel {
-                look::glow_round(ui, margin_x, ry, row_w, row_h, ui.px(8), COLOR_ACCENT, 0.8);
+                look::glow_round(ui, margin_x, ry, row_w, row_h, ui.px(8), COLOR_ACCENT, 0.85);
                 look::outline(ui, margin_x, ry, row_w, row_h, ui.px(8), ui.px(2), COLOR_ACCENT, 1.0);
             }
 
-            // File pill
-            ui.text(margin_x + ui.px(18), ry + ui.px(14), "APK", 18, COLOR_GREEN);
-            let name_clipped = clip_text(ui, &file.name, 20, row_w - ui.px(220));
-            ui.text(margin_x + ui.px(70), ry + ui.px(14), &name_clipped, 20, if is_sel { COLOR_TEXT } else { COLOR_DIM });
+            // File pill badge
+            let bw = ui.measure("APK", badge_font) + ui.px(16);
+            let bh = row_h - ui.px(18);
+            let by = ry + ui.px(9);
+            look::round(ui, margin_x + ui.px(12), by, bw, bh, ui.px(6), COLOR_SURFACE, 1.0);
+            ui.text_center(margin_x + ui.px(12) + bw / 2, by + ui.px(4), "APK", badge_font, COLOR_GREEN);
+
+            let name_clipped = clip_text(ui, &file.name, name_font, row_w - bw - ui.px(200));
+            ui.text(margin_x + ui.px(20) + bw, ry + (row_h - name_font) / 2 - ui.px(1), &name_clipped, name_font, if is_sel { COLOR_TEXT } else { COLOR_DIM });
 
             let sz_str = format_bytes(file.bytes);
-            ui.text(margin_x + row_w - ui.px(120), ry + ui.px(14), &sz_str, 18, COLOR_YELLOW);
+            let sw = ui.measure(&sz_str, size_font);
+            ui.text(margin_x + row_w - sw - ui.px(18), ry + (row_h - size_font) / 2 - ui.px(1), &sz_str, size_font, COLOR_YELLOW);
         }
     }
 
-    fn draw_detail_view(&self, ui: &mut Ui, item: &AppItem, detail: Option<&AppDetail>, sel_option: usize, sel_screenshot: usize, focus_shots: bool, loading: bool) {
+    fn draw_detail_view(&self, ui: &mut Ui, item: &AppItem, detail: Option<&AppDetail>, sel_option: usize, sel_screenshot: usize, focus_shots: bool, show_desc_modal: bool, desc_scroll: usize, loading: bool) {
         let (w, h) = (ui.w(), ui.h());
         let top_y = ui.px(74);
 
@@ -1188,14 +1230,14 @@ impl App {
         let card_w = w - margin_x * 2;
 
         // Top info card
-        let top_card_h = ui.px(100);
+        let top_card_h = if ui.is_brick { ui.px(94) } else { ui.px(84) };
         look::round(ui, margin_x, top_y, card_w, top_card_h, ui.px(12), COLOR_SURFACE, 1.0);
         look::outline(ui, margin_x, top_y, card_w, top_card_h, ui.px(12), ui.px(1), COLOR_RAISED, 0.9);
 
         // Icon
         let icon_x = margin_x + ui.px(14);
-        let icon_y = top_y + ui.px(14);
-        let icon_sz = ui.px(72);
+        let icon_y = top_y + ui.px(12);
+        let icon_sz = if ui.is_brick { ui.px(70) } else { ui.px(60) };
         let mut drawn_icon = false;
         if let Some(u) = &item.icon_url {
             if let Some(cached_img) = self.images.get(u) {
@@ -1209,28 +1251,28 @@ impl App {
             ui.text_center(icon_x + icon_sz / 2, icon_y + icon_sz / 2 - ui.px(12), &initial, 28, COLOR_ACCENT);
         }
 
-        // Title & metadata
-        let title_font = if ui.is_brick { 28 } else { 24 };
-        let sub_font = if ui.is_brick { 20 } else { 18 };
+        // Title & metadata (large typography matching apk-installer)
+        let title_font = if ui.is_brick { 34 } else { 26 };
+        let sub_font = if ui.is_brick { 22 } else { 18 };
         let info_x = icon_x + icon_sz + ui.px(16);
         let title_clipped = clip_text(ui, &item.title, title_font, card_w - icon_sz - ui.px(48));
-        ui.text(info_x, top_y + ui.px(14), &title_clipped, title_font, COLOR_ACCENT);
+        ui.text(info_x, top_y + ui.px(10), &title_clipped, title_font, COLOR_ACCENT);
 
         let dev_str = detail
-            .map(|d| if d.developer.is_empty() { "High Moon / APKVision" } else { d.developer.as_str() })
-            .unwrap_or("High Moon / APKVision");
-        let edition_str = if item.edition.is_empty() { "Full Edition" } else { item.edition.as_str() };
-        let ver_str = if item.version.is_empty() { "Latest" } else { item.version.as_str() };
+            .map(|d| if d.developer.is_empty() { "APKVision" } else { d.developer.as_str() })
+            .unwrap_or("APKVision");
+        let edition_str = if item.edition.is_empty() { "Bản đầy đủ" } else { item.edition.as_str() };
+        let ver_str = if item.version.is_empty() { "Mới nhất" } else { item.version.as_str() };
         let sub = format!("{}  •  {}  •  {}", edition_str, ver_str, dev_str);
-        ui.text(info_x, top_y + ui.px(54), &clip_text(ui, &sub, sub_font, card_w - icon_sz - ui.px(48)), sub_font, COLOR_DIM);
+        ui.text(info_x, top_y + ui.px(50), &clip_text(ui, &sub, sub_font, card_w - icon_sz - ui.px(48)), sub_font, COLOR_DIM);
 
         if loading {
-            ui.text_center(w / 2, top_y + ui.px(220), "Đang tải thông tin chi tiết & hình ảnh...", 22, COLOR_TEXT);
+            ui.text_center(w / 2, top_y + ui.px(220), "Đang tải thông tin chi tiết & hình ảnh...", 24, COLOR_TEXT);
             return;
         }
 
         let Some(d) = detail else {
-            ui.text_center(w / 2, top_y + ui.px(220), "Không có dữ liệu chi tiết.", 22, COLOR_DIM);
+            ui.text_center(w / 2, top_y + ui.px(220), "Không có dữ liệu chi tiết.", 24, COLOR_DIM);
             return;
         };
 
@@ -1239,10 +1281,10 @@ impl App {
         let num_shots = if ui.is_brick { d.screenshots.len().min(3) } else { d.screenshots.len().min(4) };
 
         let (shot_w, shot_h) = if num_shots > 0 {
-            let label_font = if ui.is_brick { 19 } else { 17 };
+            let label_font = if ui.is_brick { 20 } else { 17 };
             ui.text(margin_x, shots_y, "ẢNH CHỤP MÀN HÌNH (Nhấn [A] để xem phóng to):", label_font, COLOR_TEXT);
             let gap = ui.px(10);
-            let max_sw = if ui.is_brick { ui.px(316) } else { ui.px(280) };
+            let max_sw = if ui.is_brick { ui.px(240) } else { ui.px(210) };
             let sw = ((card_w - gap * (num_shots as i32 - 1).max(0)) / num_shots as i32).min(max_sw);
             let sh = (sw * 9) / 16;
             let mut sx = margin_x;
@@ -1257,7 +1299,7 @@ impl App {
                 if let Some(cached_shot) = self.images.get(&thumb_key).or_else(|| self.images.get(su)) {
                     ui.image(sx, sy, cached_shot);
                 } else {
-                    ui.text_center(sx + sw / 2, sy + sh / 2 - ui.px(8), "Đang tải...", 15, COLOR_DIM);
+                    ui.text_center(sx + sw / 2, sy + sh / 2 - ui.px(8), "Đang tải...", 16, COLOR_DIM);
                 }
 
                 if is_sel_shot {
@@ -1275,15 +1317,15 @@ impl App {
         };
 
         // Download options section
-        let opts_y = if num_shots > 0 { shots_y + shot_h + ui.px(28) } else { shots_y + ui.px(10) };
-        let opts_hdr_font = if ui.is_brick { 20 } else { 17 };
+        let opts_y = if num_shots > 0 { shots_y + shot_h + ui.px(24) } else { shots_y + ui.px(8) };
+        let opts_hdr_font = if ui.is_brick { 22 } else { 18 };
         ui.text(margin_x, opts_y, "CÁC BẢN CÀI ĐẶT CÓ SẴN (Lưu vào /mnt/SDCARD/Data/apk):", opts_hdr_font, COLOR_TEXT);
 
-        let mut cur_y = opts_y + ui.px(24);
-        let opt_h = if ui.is_brick { ui.px(54) } else { ui.px(46) };
-        let opt_title_font = if ui.is_brick { 22 } else { 18 };
-        let opt_badge_font = if ui.is_brick { 18 } else { 15 };
-        let opt_size_font = if ui.is_brick { 22 } else { 17 };
+        let mut cur_y = opts_y + ui.px(26);
+        let opt_h = if ui.is_brick { ui.px(50) } else { ui.px(44) };
+        let opt_title_font = if ui.is_brick { 24 } else { 19 };
+        let opt_badge_font = if ui.is_brick { 20 } else { 16 };
+        let opt_size_font = if ui.is_brick { 22 } else { 18 };
 
         for (idx, opt) in d.options.iter().enumerate().take(3) {
             let is_sel = !focus_shots && idx == sel_option;
@@ -1299,7 +1341,7 @@ impl App {
 
             // Kind badge
             let kw = ui.measure(&opt.kind, opt_badge_font) + ui.px(16);
-            let badge_h = if ui.is_brick { ui.px(34) } else { ui.px(28) };
+            let badge_h = if ui.is_brick { ui.px(32) } else { ui.px(28) };
             let badge_y = cur_y + (opt_h - badge_h) / 2;
             look::round(ui, margin_x + ui.px(10), badge_y, kw, badge_h, ui.px(6), COLOR_SURFACE, 1.0);
             ui.text_center(margin_x + ui.px(10) + kw / 2, badge_y + ui.px(4), &opt.kind, opt_badge_font, COLOR_ACCENT);
@@ -1317,11 +1359,11 @@ impl App {
             cur_y += opt_h + ui.px(6);
         }
 
-        // Per-file installation guide or game description note box
-        let foot_y = h - ui.px(38);
-        let note_y = cur_y + ui.px(4);
+        // Per-file installation guide or game description note box (expanded vertical space)
+        let foot_y = h - ui.px(56);
+        let note_y = cur_y + ui.px(6);
         if note_y + ui.px(40) < foot_y {
-            let note_box_h = foot_y - note_y - ui.px(6);
+            let note_box_h = foot_y - note_y - ui.px(8);
             look::round(ui, margin_x, note_y, card_w, note_box_h, ui.px(8), COLOR_SURFACE, 0.9);
             look::outline(ui, margin_x, note_y, card_w, note_box_h, ui.px(8), ui.px(1), COLOR_RAISED, 0.7);
 
@@ -1338,35 +1380,141 @@ impl App {
                 "MÔ TẢ TRÒ CHƠI:"
             };
 
-            let lbl_font = if ui.is_brick { 18 } else { 15 };
-            let body_font = if ui.is_brick { 20 } else { 16 };
-            ui.text(margin_x + ui.px(12), note_y + ui.px(7), note_label, lbl_font, COLOR_YELLOW);
+            let lbl_font = if ui.is_brick { 20 } else { 17 };
+            let body_font = if ui.is_brick { 22 } else { 18 };
+            ui.text(margin_x + ui.px(14), note_y + ui.px(8), note_label, lbl_font, COLOR_YELLOW);
 
-            let max_text_w = card_w - ui.px(24);
-            let max_lines = if note_box_h >= ui.px(68) { 2 } else { 1 };
+            // Pill hint in the top-right corner to open full description modal
+            let more_cap = "Xem đầy đủ";
+            let more_kw = ui.measure(more_cap, lbl_font) + ui.px(44);
+            let more_x = margin_x + card_w - more_kw - ui.px(12);
+            let more_y = note_y + ui.px(8);
+            look::keycap(ui, more_x, more_y + ui.px(10), "Y", 18);
+            ui.text(more_x + ui.px(32), more_y + ui.px(2), more_cap, lbl_font, COLOR_TEXT);
+
+            let max_text_w = card_w - ui.px(28);
+            let line_h = if ui.is_brick { ui.px(26) } else { ui.px(22) };
+            let max_lines = ((note_box_h - ui.px(38)) / line_h).max(1) as usize;
             let lines = wrap_text(ui, note_text, body_font, max_text_w, max_lines);
-            let mut line_y = note_y + ui.px(28);
+            let mut line_y = note_y + ui.px(36);
             for l in lines {
-                ui.text(margin_x + ui.px(12), line_y, &l, body_font, COLOR_TEXT);
-                line_y += ui.px(22);
+                ui.text(margin_x + ui.px(14), line_y, &l, body_font, COLOR_TEXT);
+                line_y += line_h;
             }
         }
 
-        // Footer hint
-        let hint_font = if ui.is_brick { 18 } else { 16 };
-        let hint_text = if focus_shots {
-            "[D-pad Trái/Phải] Chọn ảnh   •   [A] Phóng to ảnh   •   [D-pad Xuống] Bản tải   •   [B] Quay lại"
+        // Bottom footer bar with pill buttons
+        let hints = if focus_shots {
+            vec![("◄ ►", "Chọn ảnh"), ("A", "Phóng to"), ("▼", "Bản tải"), ("Y", "Xem mô tả"), ("B", "Quay lại")]
         } else {
-            "[D-pad Lên/Xuống] Chọn bản tải   •   [D-pad Lên] Lên xem ảnh   •   [A] Tải về   •   [B] Quay lại"
+            vec![("▲ ▼", "Chọn bản tải"), ("▲", "Xem ảnh"), ("A", "Tải về"), ("Y", "Xem mô tả"), ("B", "Quay lại")]
         };
-        ui.text(margin_x, foot_y, hint_text, hint_font, COLOR_DIM);
+        self.draw_footer_bar(ui, &hints, None);
+
+        // Show full description modal overlay if active
+        if show_desc_modal {
+            self.draw_description_modal(ui, item, d, desc_scroll);
+        }
+    }
+
+    fn draw_description_modal(&self, ui: &mut Ui, item: &AppItem, d: &AppDetail, scroll_offset: usize) {
+        let (w, h) = (ui.w(), ui.h());
+        ui.shade(85);
+
+        let mw = if ui.is_brick { ui.px(940).min(w - ui.px(32)) } else { ui.px(800).min(w - ui.px(40)) };
+        let mh = if ui.is_brick { ui.px(660).min(h - ui.px(48)) } else { ui.px(440).min(h - ui.px(32)) };
+        let mx = (w - mw) / 2;
+        let my = (h - mh) / 2;
+
+        look::round(ui, mx, my, mw, mh, ui.px(16), COLOR_SURFACE, 0.98);
+        look::glow_round(ui, mx, my, mw, mh, ui.px(16), COLOR_ACCENT, 0.8);
+        look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), COLOR_ACCENT, 1.0);
+
+        // Header
+        let title_font = if ui.is_brick { 32 } else { 26 };
+        let sub_font = if ui.is_brick { 22 } else { 18 };
+        let t_clip = clip_text(ui, &item.title, title_font, mw - ui.px(80));
+        ui.text(mx + ui.px(32), my + ui.px(22), &t_clip, title_font, COLOR_ACCENT);
+
+        let dev_str = if d.developer.is_empty() { "APKVision" } else { &d.developer };
+        let ver_str = if item.version.is_empty() { "Mới nhất" } else { &item.version };
+        let sub = format!("Phiên bản: {}   •   Phát triển: {}", ver_str, dev_str);
+        ui.text(mx + ui.px(32), my + ui.px(62), &clip_text(ui, &sub, sub_font, mw - ui.px(80)), sub_font, COLOR_DIM);
+
+        look::line_h(ui, mx + ui.px(24), my + ui.px(96), mw - ui.px(48), COLOR_RAISED);
+
+        // Content: combine installation guide and full description
+        let mut full_text = String::new();
+        if let Some(n) = &d.note {
+            if !n.is_empty() {
+                full_text.push_str("[HƯỚNG DẪN CÀI ĐẶT & GHI CHÚ]\n");
+                full_text.push_str(n);
+                full_text.push_str("\n\n");
+            }
+        }
+        if !d.description.is_empty() {
+            full_text.push_str("[MÔ TẢ CHI TIẾT TRÒ CHƠI]\n");
+            full_text.push_str(&d.description);
+        }
+        if full_text.is_empty() {
+            full_text.push_str("Không có thông tin mô tả chi tiết cho trò chơi này.");
+        }
+
+        let body_font = if ui.is_brick { 22 } else { 19 };
+        let line_h = if ui.is_brick { ui.px(28) } else { ui.px(24) };
+        let inner_w = mw - ui.px(76);
+        let all_lines = wrap_text(ui, &full_text, body_font, inner_w, 300);
+
+        let content_y = my + ui.px(108);
+        let bottom_bar_h = ui.px(54);
+        let content_h = mh - (content_y - my) - bottom_bar_h;
+        let visible_lines = (content_h / line_h).max(1) as usize;
+
+        let max_scroll = all_lines.len().saturating_sub(visible_lines);
+        let start = scroll_offset.min(max_scroll);
+
+        let mut ly = content_y;
+        for line in all_lines.iter().skip(start).take(visible_lines) {
+            let color = if line.starts_with('[') && line.ends_with(']') {
+                COLOR_YELLOW
+            } else {
+                COLOR_TEXT
+            };
+            ui.text(mx + ui.px(32), ly, line, body_font, color);
+            ly += line_h;
+        }
+
+        // Scrollbar if needed
+        if all_lines.len() > visible_lines {
+            look::scrollbar(ui, mx + mw - ui.px(18), content_y, content_h, start, visible_lines, all_lines.len());
+        }
+
+        // Modal footer hints
+        let bar_y = my + mh - bottom_bar_h;
+        look::line_h(ui, mx, bar_y, mw, COLOR_RAISED);
+        let cy = bar_y + bottom_bar_h / 2;
+
+        let mut hx = mx + ui.px(32);
+        let modal_hints = [("▲ ▼", "Cuộn trang"), ("B / Y / A", "Đóng mô tả")];
+        for (k, l) in modal_hints {
+            let kw = look::keycap(ui, hx, cy, k, 18);
+            hx += kw + ui.px(8);
+            ui.text(hx, cy - ui.px(20) * 52 / 100, l, 20, COLOR_DIM);
+            hx += ui.measure(l, 20) + ui.px(28);
+        }
+
+        if all_lines.len() > visible_lines {
+            let pct = format!("Dòng {}/{}", start + 1, all_lines.len());
+            let pw = ui.measure(&pct, 18);
+            ui.text(mx + mw - pw - ui.px(32), cy - ui.px(18) * 52 / 100, &pct, 18, COLOR_YELLOW);
+        }
     }
 
     fn draw_fullscreen_screenshot(&self, ui: &mut Ui, item: &AppItem, d: &AppDetail, img_idx: usize) {
         let (w, h) = (ui.w(), ui.h());
         ui.background();
 
-        let bar_h = if ui.is_brick { ui.px(50) } else { ui.px(44) };
+        let bar_h = ui.px(56);
         let view_h = h - bar_h;
         let num_shots = d.screenshots.len().min(4);
 
@@ -1376,37 +1524,31 @@ impl App {
                 // Stretch to fit screen while strictly keeping aspect ratio, with analog zoom & pan
                 ui.draw_image_fitted(cached_shot, 0, 0, w, view_h, self.view_zoom, self.view_pan_x, self.view_pan_y);
             } else {
-                ui.text_center(w / 2, view_h / 2 - ui.px(20), "Đang tải ảnh chụp màn hình...", 22, COLOR_TEXT);
+                ui.text_center(w / 2, view_h / 2 - ui.px(20), "Đang tải ảnh chụp màn hình...", 24, COLOR_TEXT);
             }
         }
 
-        // Bottom control bar
-        look::round(ui, 0, h - bar_h, w, bar_h, 0, COLOR_SURFACE, 1.0);
-        look::line_h(ui, 0, h - bar_h, w, COLOR_RAISED);
-
-        let bar_font = if ui.is_brick { 18 } else { 16 };
+        // Bottom control bar with pill button hints
         let zoom_badge = if self.view_zoom > 1.05 {
             format!("{:.1}x", self.view_zoom)
         } else {
-            "1.0x (Chuẩn)".to_string()
+            "1.0x".to_string()
         };
-        let title_str = format!("{} • Ảnh {}/{} • Zoom: {}", item.title, img_idx + 1, num_shots, zoom_badge);
-        ui.text(ui.px(16), h - bar_h + ui.px(13), &title_str, bar_font, COLOR_ACCENT);
+        let r_info = format!("Ảnh {}/{} • Zoom: {}", img_idx + 1, num_shots, zoom_badge);
 
-        let nav_hint = if self.view_zoom > 1.05 {
-            "[Cần Trái/D-pad] Di chuyển   •   [Cần Phải/X/Y] Zoom   •   [SELECT] 1.0x   •   [B] Đóng"
+        let hints = if self.view_zoom > 1.05 {
+            vec![("Cần L/D-pad", "Di chuyển"), ("Cần R/X/Y", "Zoom"), ("SELECT", "1.0x"), ("B", "Đóng")]
         } else {
-            "[Cần Phải/X] Zoom   •   [D-pad Trái/Phải] Đổi ảnh   •   [B / A] Đóng"
+            vec![("Cần R/X", "Zoom"), ("◄ ►", "Đổi ảnh"), ("B / A", "Đóng")]
         };
-        let nw = ui.measure(nav_hint, bar_font);
-        ui.text(w - nw - ui.px(16), h - bar_h + ui.px(13), nav_hint, bar_font, COLOR_DIM);
+        self.draw_footer_bar(ui, &hints, Some((&r_info, COLOR_ACCENT)));
     }
 
     fn draw_confirm_modal(&self, ui: &mut Ui, item_title: &str, option_title: &str, file_name: &str, size_str: &str) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = if ui.is_brick { ui.px(860).min(w - ui.px(32)) } else { ui.px(740).min(w - ui.px(40)) };
-        let mh = if ui.is_brick { ui.px(420) } else { ui.px(380) };
+        let mw = if ui.is_brick { ui.px(880).min(w - ui.px(32)) } else { ui.px(760).min(w - ui.px(40)) };
+        let mh = if ui.is_brick { ui.px(440) } else { ui.px(380) };
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
 
@@ -1414,8 +1556,8 @@ impl App {
         look::glow_round(ui, mx, my, mw, mh, ui.px(16), COLOR_ACCENT, 0.7);
         look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), COLOR_ACCENT, 1.0);
 
-        let title_font = if ui.is_brick { 26 } else { 24 };
-        let body_font = if ui.is_brick { 22 } else { 20 };
+        let title_font = if ui.is_brick { 30 } else { 26 };
+        let body_font = if ui.is_brick { 24 } else { 20 };
 
         ui.text(mx + ui.px(36), my + ui.px(28), "XÁC NHẬN TẢI VỀ MÁY TRIMUI", title_font, COLOR_ACCENT);
 
@@ -1426,28 +1568,28 @@ impl App {
         let path_line = format!("Lưu vào: /mnt/SDCARD/Data/apk/{}", file_name);
 
         ui.text(mx + ui.px(36), my + ui.px(76), &app_line, body_font, COLOR_TEXT);
-        ui.text(mx + ui.px(36), my + ui.px(116), &opt_line, body_font, COLOR_DIM);
-        ui.text(mx + ui.px(36), my + ui.px(156), &fn_line, body_font, COLOR_YELLOW);
-        ui.text(mx + ui.px(36), my + ui.px(196), &sz_line, body_font, COLOR_GREEN);
-        ui.text(mx + ui.px(36), my + ui.px(236), &path_line, body_font - 1, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(118), &opt_line, body_font, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(160), &fn_line, body_font, COLOR_YELLOW);
+        ui.text(mx + ui.px(36), my + ui.px(202), &sz_line, body_font, COLOR_GREEN);
+        ui.text(mx + ui.px(36), my + ui.px(244), &path_line, body_font - 2, COLOR_DIM);
 
         // Action buttons
-        let btn_y = my + mh - ui.px(66);
-        let btn_h = if ui.is_brick { ui.px(46) } else { ui.px(42) };
-        let btn_font = if ui.is_brick { 22 } else { 20 };
+        let btn_y = my + mh - ui.px(70);
+        let btn_h = if ui.is_brick { ui.px(50) } else { ui.px(44) };
+        let btn_font = if ui.is_brick { 24 } else { 20 };
 
-        look::round(ui, mx + ui.px(36), btn_y, ui.px(260), btn_h, ui.px(8), COLOR_GREEN, 1.0);
-        ui.text_center(mx + ui.px(36) + ui.px(130), btn_y + ui.px(10), "[A] BẮT ĐẦU TẢI", btn_font, COLOR_INK);
+        look::round(ui, mx + ui.px(36), btn_y, ui.px(270), btn_h, ui.px(8), COLOR_GREEN, 1.0);
+        ui.text_center(mx + ui.px(36) + ui.px(135), btn_y + ui.px(11), "[A] BẮT ĐẦU TẢI", btn_font, COLOR_INK);
 
-        look::round(ui, mx + mw - ui.px(236), btn_y, ui.px(200), btn_h, ui.px(8), COLOR_RAISED, 1.0);
-        ui.text_center(mx + mw - ui.px(236) + ui.px(100), btn_y + ui.px(10), "[B] HỦY BỎ", btn_font, COLOR_TEXT);
+        look::round(ui, mx + mw - ui.px(246), btn_y, ui.px(210), btn_h, ui.px(8), COLOR_RAISED, 1.0);
+        ui.text_center(mx + mw - ui.px(246) + ui.px(105), btn_y + ui.px(11), "[B] HỦY BỎ", btn_font, COLOR_TEXT);
     }
 
     fn draw_downloading_modal(&self, ui: &mut Ui, item_title: &str, file_name: &str, p: &DownloadProgress) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = if ui.is_brick { ui.px(860).min(w - ui.px(32)) } else { ui.px(780).min(w - ui.px(40)) };
-        let mh = if ui.is_brick { ui.px(390) } else { ui.px(360) };
+        let mw = if ui.is_brick { ui.px(880).min(w - ui.px(32)) } else { ui.px(780).min(w - ui.px(40)) };
+        let mh = if ui.is_brick { ui.px(400) } else { ui.px(360) };
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
 
@@ -1455,20 +1597,20 @@ impl App {
         look::glow_round(ui, mx, my, mw, mh, ui.px(16), COLOR_GREEN, 0.6);
         look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), COLOR_GREEN, 1.0);
 
-        let title_font = if ui.is_brick { 26 } else { 24 };
-        let body_font = if ui.is_brick { 22 } else { 20 };
+        let title_font = if ui.is_brick { 30 } else { 26 };
+        let body_font = if ui.is_brick { 24 } else { 20 };
 
         ui.text(mx + ui.px(36), my + ui.px(32), "ĐANG TẢI VỀ /mnt/SDCARD/Data/apk...", title_font, COLOR_GREEN);
 
         let t_clip = clip_text(ui, item_title, body_font, mw - ui.px(80));
-        ui.text(mx + ui.px(36), my + ui.px(76), &t_clip, body_font, COLOR_TEXT);
-        ui.text(mx + ui.px(36), my + ui.px(112), file_name, body_font - 1, COLOR_DIM);
+        ui.text(mx + ui.px(36), my + ui.px(78), &t_clip, body_font, COLOR_TEXT);
+        ui.text(mx + ui.px(36), my + ui.px(116), file_name, body_font - 1, COLOR_DIM);
 
         // Progress Bar
         let pb_x = mx + ui.px(36);
-        let pb_y = my + ui.px(156);
+        let pb_y = my + ui.px(162);
         let pb_w = mw - ui.px(72);
-        let pb_h = if ui.is_brick { ui.px(28) } else { ui.px(26) };
+        let pb_h = if ui.is_brick { ui.px(30) } else { ui.px(26) };
 
         look::round(ui, pb_x, pb_y, pb_w, pb_h, ui.px(6), COLOR_RAISED, 1.0);
 
@@ -1488,18 +1630,18 @@ impl App {
         } else {
             format!("{} đã tải   •   {}", dl_str, speed_str)
         };
-        let stats_font = if ui.is_brick { 22 } else { 20 };
-        ui.text(mx + ui.px(36), my + ui.px(198), &stats_str, stats_font, COLOR_YELLOW);
+        let stats_font = if ui.is_brick { 24 } else { 20 };
+        ui.text(mx + ui.px(36), my + ui.px(206), &stats_str, stats_font, COLOR_YELLOW);
 
-        let cancel_font = if ui.is_brick { 20 } else { 19 };
-        ui.text_center(w / 2, my + mh - ui.px(42), "Nhấn [B] hoặc [MENU] để hủy tải về", cancel_font, COLOR_DIM);
+        let cancel_font = if ui.is_brick { 22 } else { 19 };
+        ui.text_center(w / 2, my + mh - ui.px(44), "Nhấn [B] hoặc [MENU] để hủy tải về", cancel_font, COLOR_DIM);
     }
 
     fn draw_message_dialog(&self, ui: &mut Ui, title: &str, message: &str, is_error: bool) {
         let (w, h) = (ui.w(), ui.h());
 
-        let mw = ui.px(720).min(w - ui.px(40));
-        let mh = ui.px(340);
+        let mw = ui.px(740).min(w - ui.px(40));
+        let mh = ui.px(360);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
 
@@ -1509,44 +1651,92 @@ impl App {
         look::glow_round(ui, mx, my, mw, mh, ui.px(16), border_c, 0.6);
         look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), border_c, 1.0);
 
-        ui.text(mx + ui.px(36), my + ui.px(32), title, 24, border_c);
+        let title_font = if ui.is_brick { 28 } else { 24 };
+        let body_font = if ui.is_brick { 24 } else { 20 };
 
-        let mut line_y = my + ui.px(80);
+        ui.text(mx + ui.px(36), my + ui.px(32), title, title_font, border_c);
+
+        let mut line_y = my + ui.px(82);
         for line in message.lines() {
-            ui.text(mx + ui.px(36), line_y, line, 20, COLOR_TEXT);
-            line_y += ui.px(30);
+            ui.text(mx + ui.px(36), line_y, line, body_font, COLOR_TEXT);
+            line_y += ui.px(32);
         }
 
-        let btn_y = my + mh - ui.px(60);
-        look::round(ui, mx + mw / 2 - ui.px(100), btn_y, ui.px(200), ui.px(40), ui.px(8), border_c, 1.0);
-        ui.text_center(mx + mw / 2, btn_y + ui.px(9), "[A] ĐÓNG", 20, COLOR_INK);
+        let btn_y = my + mh - ui.px(64);
+        look::round(ui, mx + mw / 2 - ui.px(100), btn_y, ui.px(200), ui.px(44), ui.px(8), border_c, 1.0);
+        ui.text_center(mx + mw / 2, btn_y + ui.px(10), "[A] ĐÓNG", 22, COLOR_INK);
+    }
+
+    fn draw_footer_bar(&self, ui: &mut Ui, hints: &[(&str, &str)], right_text: Option<(&str, Rgb)>) {
+        let (w, h) = (ui.w(), ui.h());
+        let bar_h = ui.px(56);
+        let cy = h - bar_h / 2;
+
+        look::round(ui, 0, h - bar_h, w, bar_h, 0, COLOR_SURFACE, 1.0);
+        look::line_h(ui, 0, h - bar_h, w, COLOR_RAISED);
+
+        let key_font = 20;
+        let label_font = if ui.is_brick { 22 } else { 20 };
+
+        let mut right_limit = w - ui.px(24);
+        if let Some((r_text, r_color)) = right_text {
+            let rw = ui.measure(r_text, label_font);
+            let rx = w - rw - ui.px(24);
+            ui.text(rx, cy - ui.px(label_font) * 52 / 100, r_text, label_font, r_color);
+            right_limit = rx - ui.px(16);
+        }
+
+        let mut x = ui.px(24);
+        for (key, label) in hints {
+            let kw = if !key.is_empty() {
+                look::keycap(ui, x, cy, key, key_font)
+            } else {
+                0
+            };
+            let lw = ui.measure(label, label_font);
+            if x + kw + lw + ui.px(8) > right_limit {
+                break;
+            }
+            if !key.is_empty() {
+                x += kw + ui.px(8);
+            }
+            ui.text(x, cy - ui.px(label_font) * 52 / 100, label, label_font, COLOR_DIM);
+            x += lw + ui.px(24);
+        }
     }
 
     fn draw_footer(&self, ui: &mut Ui) {
-        let (w, h) = (ui.w(), ui.h());
-        let fy = h - ui.px(40);
-
-        let hint = match self.tab {
+        let hints = match self.tab {
             CategoryTab::Downloaded => {
-                "[D-pad] Di chuyển   [A] Xem chi tiết   [L1/R1] Chuyển mục   [MENU] Thoát"
+                vec![
+                    ("◄ ► ▲ ▼", "Di chuyển"),
+                    ("A", "Chi tiết"),
+                    ("L1/R1", "Chuyển mục"),
+                    ("MENU", "Thoát"),
+                ]
             }
             _ => {
-                "[D-pad] Di chuyển   [A] Xem & Tải về   [X] Tìm kiếm   [Y] Tải lại   [L1/R1] Mục khác   [MENU] Thoát"
+                vec![
+                    ("◄ ► ▲ ▼", "Di chuyển"),
+                    ("A", "Xem & Tải"),
+                    ("X", "Tìm kiếm"),
+                    ("Y", "Tải lại"),
+                    ("L1/R1", "Mục khác"),
+                    ("MENU", "Thoát"),
+                ]
             }
         };
 
-        look::line_h(ui, 0, h - ui.px(54), w, COLOR_RAISED);
-        ui.text(ui.px(24), fy, hint, 18, COLOR_DIM);
-
-        if self.loading_more {
-            let loading_str = "Đang tải thêm trang...";
-            let lw = ui.measure(loading_str, 18);
-            ui.text(w - lw - ui.px(24), fy, loading_str, 18, COLOR_YELLOW);
+        let p_str = format!("{} mục (Trang {})", self.items.len(), self.page);
+        let right_info = if self.loading_more {
+            Some(("Đang tải thêm trang...", COLOR_YELLOW))
         } else if !self.items.is_empty() && self.tab != CategoryTab::Downloaded {
-            let p_str = format!("{} mục (Trang {})", self.items.len(), self.page);
-            let pw = ui.measure(&p_str, 18);
-            ui.text(w - pw - ui.px(24), fy, &p_str, 18, COLOR_ACCENT);
-        }
+            Some((p_str.as_str(), COLOR_ACCENT))
+        } else {
+            None
+        };
+
+        self.draw_footer_bar(ui, &hints, right_info);
     }
 }
 
@@ -1567,23 +1757,35 @@ fn clip_text(ui: &Ui, s: &str, size: i32, max_w: i32) -> String {
 
 fn wrap_text(ui: &Ui, s: &str, size: i32, max_w: i32, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut cur_line = String::new();
-    for word in s.split_whitespace() {
-        let test = if cur_line.is_empty() { word.to_string() } else { format!("{} {}", cur_line, word) };
-        if ui.measure(&test, size) <= max_w {
-            cur_line = test;
-        } else {
-            if !cur_line.is_empty() {
-                lines.push(std::mem::take(&mut cur_line));
-                if lines.len() >= max_lines {
-                    break;
-                }
+    for paragraph in s.lines() {
+        let trimmed = paragraph.trim();
+        if trimmed.is_empty() {
+            if !lines.is_empty() && lines.len() < max_lines {
+                lines.push(String::new());
             }
-            cur_line = word.to_string();
+            continue;
         }
-    }
-    if !cur_line.is_empty() && lines.len() < max_lines {
-        lines.push(cur_line);
+        let mut cur_line = String::new();
+        for word in trimmed.split_whitespace() {
+            let test = if cur_line.is_empty() { word.to_string() } else { format!("{} {}", cur_line, word) };
+            if ui.measure(&test, size) <= max_w {
+                cur_line = test;
+            } else {
+                if !cur_line.is_empty() {
+                    lines.push(std::mem::take(&mut cur_line));
+                    if lines.len() >= max_lines {
+                        return lines;
+                    }
+                }
+                cur_line = word.to_string();
+            }
+        }
+        if !cur_line.is_empty() {
+            lines.push(cur_line);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+        }
     }
     lines
 }
@@ -1764,6 +1966,8 @@ fn main() {
             sel_screenshot: 0,
             focus_shots: false,
             fullscreen_shot: false,
+            show_desc_modal: false,
+            desc_scroll: 0,
             loading: false,
         };
         app.draw(&mut ui);
@@ -1967,6 +2171,8 @@ fn main() {
             sel_screenshot: 0,
             focus_shots: false,
             fullscreen_shot: false,
+            show_desc_modal: false,
+            desc_scroll: 0,
             loading: false,
         };
         save_frame(&mut app, &mut ui, 16);
@@ -2227,6 +2433,8 @@ mod tests {
             sel_screenshot: 0,
             focus_shots: true,
             fullscreen_shot: true,
+            show_desc_modal: false,
+            desc_scroll: 0,
             loading: false,
         };
 
@@ -2322,5 +2530,81 @@ mod tests {
         assert!(app.pending_images.contains("https://example.com/icon_6.png"));
         assert!(app.pending_images.contains("https://example.com/icon_7.png"));
         assert!(app.pending_images.contains("https://example.com/icon_8.png"));
+    }
+
+    #[test]
+    fn test_detail_description_modal_toggle_and_scroll() {
+        let mut app = make_test_app();
+        app.mode = ScreenMode::Detail {
+            item: app.items[0].clone(),
+            detail: Some(AppDetail {
+                title: "Darkwatch".into(),
+                version: "v3.7".into(),
+                developer: "High Moon".into(),
+                category: "Port".into(),
+                description: "Long game description\nParagraph 2\nParagraph 3".into(),
+                note: Some("Install guide".into()),
+                icon_url: None,
+                screenshots: vec![],
+                options: vec![],
+            }),
+            sel_option: 0,
+            sel_screenshot: 0,
+            focus_shots: false,
+            fullscreen_shot: false,
+            show_desc_modal: false,
+            desc_scroll: 0,
+            loading: false,
+        };
+
+        // Pressing Y opens description modal
+        let k_y = Key { code: BTN_Y, down: true, repeat: false };
+        app.handle_key(k_y, 1);
+        if let ScreenMode::Detail { show_desc_modal, desc_scroll, .. } = &app.mode {
+            assert!(*show_desc_modal, "Pressing Y must open description modal");
+            assert_eq!(*desc_scroll, 0);
+        } else {
+            panic!("Expected ScreenMode::Detail");
+        }
+
+        // Down scrolls by 1
+        let k_down = Key { code: KEY_DOWN, down: true, repeat: false };
+        app.handle_key(k_down, 1);
+        if let ScreenMode::Detail { desc_scroll, .. } = &app.mode {
+            assert_eq!(*desc_scroll, 1, "Down must increment desc_scroll");
+        }
+
+        // R1 scrolls down by 5
+        let k_r1 = Key { code: BTN_R1, down: true, repeat: false };
+        app.handle_key(k_r1, 1);
+        if let ScreenMode::Detail { desc_scroll, .. } = &app.mode {
+            assert_eq!(*desc_scroll, 6, "R1 must add 5 to desc_scroll");
+        }
+
+        // L1 scrolls up by 5
+        let k_l1 = Key { code: BTN_L1, down: true, repeat: false };
+        app.handle_key(k_l1, 1);
+        if let ScreenMode::Detail { desc_scroll, .. } = &app.mode {
+            assert_eq!(*desc_scroll, 1, "L1 must subtract 5 from desc_scroll");
+        }
+
+        // Pressing B closes description modal
+        let k_b = Key { code: BTN_B, down: true, repeat: false };
+        app.handle_key(k_b, 1);
+        if let ScreenMode::Detail { show_desc_modal, .. } = &app.mode {
+            assert!(!*show_desc_modal, "Pressing B must close description modal");
+        }
+    }
+
+    #[test]
+    fn test_wrap_text_multiline_paragraphs() {
+        let screen = Screen::offscreen(800, 600);
+        let ui = Ui::new(screen).unwrap();
+        let text = "First paragraph line.\n\nSecond paragraph line with several words that need wrapping.";
+        let lines = wrap_text(&ui, text, 22, 200, 10);
+        assert!(lines.len() >= 3, "Paragraphs with multiple lines should be preserved");
+        assert_eq!(lines[0], "First paragraph line.");
+        assert_eq!(lines[1], "");
+        assert!(lines[2].contains("Second paragraph"));
     }
 }

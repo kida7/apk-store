@@ -357,14 +357,12 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         cursor = pos + end.max(1);
     }
 
-    // 6. Game Description snippet
+    // 6. Game Description
     let mut description = String::new();
     if let Some(pos) = html.find("id=\"apk-post-description\"") {
         if let Some(desc_block) = extract_between(&html[pos..], ">", "</div>") {
             let clean = decode_html_entities(desc_block);
-            let words: Vec<&str> = clean.split_whitespace().collect();
-            description = words.iter().take(60).cloned().collect::<Vec<&str>>().join(" ");
-            if words.len() > 60 { description.push_str("..."); }
+            description = clean.split_whitespace().collect::<Vec<&str>>().join(" ");
         }
     }
 
