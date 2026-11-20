@@ -16,7 +16,7 @@ use kit::png::Image;
 use kit::screen::Screen;
 use kit::ui::{Rgb, Ui};
 use net::DownloadProgress;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -144,6 +144,7 @@ enum WorkerMsg {
     DirectResolved(Result<(String, String, Option<String>), String>),
     DownloadTick(DownloadProgress),
     ImageLoaded(String, Image),
+    ImageFailed(String),
 }
 
 struct App {
@@ -164,6 +165,8 @@ struct App {
     rx: Option<Receiver<WorkerMsg>>,
     tx: std::sync::mpsc::Sender<WorkerMsg>,
     images: HashMap<String, Image>,
+    pending_images: HashSet<String>,
+    failed_images: HashSet<String>,
     detail_screenshots: Vec<Image>,
     status_toast: Option<(String, Instant)>,
     view_zoom: f32,
@@ -192,6 +195,8 @@ impl App {
             rx: Some(rx),
             tx,
             images: HashMap::new(),
+            pending_images: HashSet::new(),
+            failed_images: HashSet::new(),
             detail_screenshots: Vec::new(),
             status_toast: None,
             view_zoom: 1.0,
@@ -235,6 +240,7 @@ impl App {
         self.page = 1;
         self.has_more = true;
         self.loading_more = false;
+        self.pending_images.clear();
 
         let url = if self.tab == CategoryTab::Search {
             if self.search_query.is_empty() {
@@ -290,13 +296,16 @@ impl App {
         let url = item.url.clone();
         let tx = self.tx.clone();
         if let Some(ref iu) = item.icon_url {
-            if !self.images.contains_key(iu) {
+            if !self.images.contains_key(iu) && !self.pending_images.contains(iu) {
+                self.pending_images.insert(iu.clone());
                 let iu_clone = iu.clone();
                 let tx_icon = self.tx.clone();
                 std::thread::spawn(move || {
                     if let Some(img) = net::fetch_image(&iu_clone) {
                         let resized = img.resized(72, 72);
                         let _ = tx_icon.send(WorkerMsg::ImageLoaded(iu_clone, resized));
+                    } else {
+                        let _ = tx_icon.send(WorkerMsg::ImageFailed(iu_clone));
                     }
                 });
             }
@@ -384,24 +393,10 @@ impl App {
                     self.loading = false;
                     match res {
                         Ok(items) => {
-                            // Queue image icon downloads for top items
-                            for it in items.iter().take(12) {
-                                if let Some(icon_u) = &it.icon_url {
-                                    if !self.images.contains_key(icon_u) {
-                                        let u = icon_u.clone();
-                                        let tx = self.tx.clone();
-                                        std::thread::spawn(move || {
-                                            if let Some(img) = net::fetch_image(&u) {
-                                                let resized = img.resized(72, 72);
-                                                let _ = tx.send(WorkerMsg::ImageLoaded(u, resized));
-                                            }
-                                        });
-                                    }
-                                }
-                            }
                             self.items = items;
                             self.sel_idx = 0;
                             self.scroll_offset = 0;
+                            self.pending_images.clear();
                             if self.items.is_empty() {
                                 self.toast("Không tìm thấy kết quả nào.");
                             }
@@ -419,20 +414,6 @@ impl App {
                                 self.has_more = false;
                             } else {
                                 self.page = next_page;
-                                for it in new_items.iter().take(8) {
-                                    if let Some(icon_u) = &it.icon_url {
-                                        if !self.images.contains_key(icon_u) {
-                                            let u = icon_u.clone();
-                                            let tx = self.tx.clone();
-                                            std::thread::spawn(move || {
-                                                if let Some(img) = net::fetch_image(&u) {
-                                                    let resized = img.resized(72, 72);
-                                                    let _ = tx.send(WorkerMsg::ImageLoaded(u, resized));
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
                                 for it in new_items {
                                     if !self.items.iter().any(|existing| existing.url == it.url) {
                                         self.items.push(it);
@@ -460,6 +441,8 @@ impl App {
                                             let thumb = img.resized(280, 158);
                                             let _ = tx.send(WorkerMsg::ImageLoaded(format!("{}_thumb", su), thumb));
                                             let _ = tx.send(WorkerMsg::ImageLoaded(su, img));
+                                        } else {
+                                            let _ = tx.send(WorkerMsg::ImageFailed(su));
                                         }
                                     });
                                 }
@@ -526,7 +509,12 @@ impl App {
                     }
                 }
                 WorkerMsg::ImageLoaded(url, img) => {
+                    self.pending_images.remove(&url);
                     self.images.insert(url, img);
+                }
+                WorkerMsg::ImageFailed(url) => {
+                    self.pending_images.remove(&url);
+                    self.failed_images.insert(url);
                 }
             }
         }
@@ -855,6 +843,74 @@ impl App {
         } else if row >= self.scroll_offset + visible_rows {
             self.scroll_offset = row + 1 - visible_rows;
         }
+
+        let icon_sz = if cols == 1 { 80 } else { 72 };
+        self.prefetch_catalog_icons(cols, icon_sz);
+    }
+
+    fn prefetch_catalog_icons(&mut self, cols: usize, icon_sz: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+
+        const MAX_CONCURRENT_FETCH: usize = 4;
+        if self.pending_images.len() >= MAX_CONCURRENT_FETCH {
+            return;
+        }
+
+        let cols = cols.max(1);
+        let start_row = self.scroll_offset;
+        let visible_rows = 5;
+        let lookahead_rows = 4;
+        let lookbehind_rows = 2;
+
+        let total_items = self.items.len();
+
+        // Priority 1: Currently visible items in viewport
+        let vis_start = start_row * cols;
+        let vis_end = ((start_row + visible_rows) * cols).min(total_items);
+
+        // Priority 2: Lookahead items (about to enter viewport when scrolling down)
+        let ahead_start = vis_end;
+        let ahead_end = ((start_row + visible_rows + lookahead_rows) * cols).min(total_items);
+
+        // Priority 3: Lookbehind items (about to enter viewport when scrolling up)
+        let behind_start = start_row.saturating_sub(lookbehind_rows) * cols;
+        let behind_end = vis_start.min(total_items);
+
+        let priority_ranges = [
+            vis_start..vis_end,
+            ahead_start..ahead_end,
+            behind_start..behind_end,
+        ];
+
+        for range in priority_ranges {
+            for idx in range {
+                if self.pending_images.len() >= MAX_CONCURRENT_FETCH {
+                    return;
+                }
+                if let Some(item) = self.items.get(idx) {
+                    if let Some(ref icon_url) = item.icon_url {
+                        if !self.images.contains_key(icon_url)
+                            && !self.pending_images.contains(icon_url)
+                            && !self.failed_images.contains(icon_url)
+                        {
+                            self.pending_images.insert(icon_url.clone());
+                            let u = icon_url.clone();
+                            let tx = self.tx.clone();
+                            std::thread::spawn(move || {
+                                if let Some(img) = net::fetch_image(&u) {
+                                    let resized = img.resized(icon_sz, icon_sz);
+                                    let _ = tx.send(WorkerMsg::ImageLoaded(u, resized));
+                                } else {
+                                    let _ = tx.send(WorkerMsg::ImageFailed(u));
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn handle_downloaded_nav(&mut self, code: u16) {
@@ -884,17 +940,20 @@ impl App {
     fn draw(&mut self, ui: &mut Ui) {
         look::background(ui);
 
-        match &self.mode {
-            ScreenMode::Catalog => {
-                self.draw_header(ui);
-                if self.tab == CategoryTab::Downloaded {
-                    self.draw_downloaded_list(ui);
-                } else {
-                    self.draw_catalog_grid(ui);
-                }
-                self.draw_footer(ui);
+        if matches!(self.mode, ScreenMode::Catalog) {
+            self.draw_header(ui);
+            if self.tab == CategoryTab::Downloaded {
+                self.draw_downloaded_list(ui);
+            } else {
+                let icon_sz = if ui.is_brick { 80 } else { 72 };
+                self.prefetch_catalog_icons(ui.cols(), icon_sz);
+                self.draw_catalog_grid(ui);
             }
-            ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, loading } => {
+            self.draw_footer(ui);
+        } else {
+            match &self.mode {
+                ScreenMode::Catalog => unreachable!(),
+                ScreenMode::Detail { item, detail, sel_option, sel_screenshot, focus_shots, fullscreen_shot, loading } => {
                 if *fullscreen_shot {
                     if let Some(d) = detail.as_ref() {
                         self.draw_fullscreen_screenshot(ui, item, d, *sel_screenshot);
@@ -919,6 +978,7 @@ impl App {
                 self.draw_header(ui);
                 self.draw_message_dialog(ui, title, message, *is_error);
             }
+        }
         }
 
         // Draw toast
@@ -1043,7 +1103,9 @@ impl App {
                 let mut drawn_icon = false;
                 if let Some(u) = &item.icon_url {
                     if let Some(cached_img) = self.images.get(u) {
-                        ui.image(icon_x, icon_y, cached_img);
+                        let ix = icon_x + (icon_sz - cached_img.w as i32) / 2;
+                        let iy = icon_y + (icon_sz - cached_img.h as i32) / 2;
+                        ui.image(ix, iy, cached_img);
                         drawn_icon = true;
                     }
                 }
@@ -2196,5 +2258,69 @@ mod tests {
         app.handle_key(key_select, 1);
         assert_eq!(app.view_zoom, 1.0, "SELECT must reset zoom to 1.0x");
         assert_eq!(app.view_pan_x, 0.0, "SELECT must reset pan to 0");
+    }
+
+    #[test]
+    fn test_viewport_icon_prefetching() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(PathBuf::from("/tmp"), tx.clone(), rx);
+        for i in 0..20 {
+            app.items.push(AppItem {
+                id: format!("{}", i),
+                title: format!("Game {}", i),
+                version: "v1.0".into(),
+                edition: "Full".into(),
+                url: format!("https://example.com/{}", i),
+                icon_url: Some(format!("https://example.com/icon_{}.png", i)),
+            });
+        }
+
+        // Initially at scroll_offset = 0 on 1-column layout (Brick)
+        assert_eq!(app.pending_images.len(), 0);
+        assert_eq!(app.images.len(), 0);
+
+        app.prefetch_catalog_icons(1, 80);
+        // MAX_CONCURRENT_FETCH is 4, so items 0, 1, 2, 3 should be queued immediately
+        assert_eq!(app.pending_images.len(), 4);
+        assert!(app.pending_images.contains("https://example.com/icon_0.png"));
+        assert!(app.pending_images.contains("https://example.com/icon_1.png"));
+        assert!(app.pending_images.contains("https://example.com/icon_2.png"));
+        assert!(app.pending_images.contains("https://example.com/icon_3.png"));
+
+        // Simulate item 0 finishing download
+        tx.send(WorkerMsg::ImageLoaded(
+            "https://example.com/icon_0.png".into(),
+            crate::kit::png::Image { w: 80, h: 80, rgba: vec![0; 80 * 80 * 4] },
+        )).unwrap();
+        app.pump();
+
+        assert_eq!(app.images.len(), 1);
+        assert_eq!(app.pending_images.len(), 3);
+        assert!(!app.pending_images.contains("https://example.com/icon_0.png"));
+
+        // Next prefetch should fill the open slot with item 4
+        app.prefetch_catalog_icons(1, 80);
+        assert_eq!(app.pending_images.len(), 4);
+        assert!(app.pending_images.contains("https://example.com/icon_4.png"));
+
+        // Now simulate user scrolling down: scroll_offset = 5
+        app.scroll_offset = 5;
+        // Mark all current pending as done so slots are free
+        for u in app.pending_images.clone() {
+            tx.send(WorkerMsg::ImageLoaded(
+                u,
+                crate::kit::png::Image { w: 80, h: 80, rgba: vec![0; 80 * 80 * 4] },
+            )).unwrap();
+        }
+        app.pump();
+        assert_eq!(app.pending_images.len(), 0);
+
+        // Prefetch should now prioritize visible items in new viewport (starting at index 5)
+        app.prefetch_catalog_icons(1, 80);
+        assert_eq!(app.pending_images.len(), 4);
+        assert!(app.pending_images.contains("https://example.com/icon_5.png"));
+        assert!(app.pending_images.contains("https://example.com/icon_6.png"));
+        assert!(app.pending_images.contains("https://example.com/icon_7.png"));
+        assert!(app.pending_images.contains("https://example.com/icon_8.png"));
     }
 }
