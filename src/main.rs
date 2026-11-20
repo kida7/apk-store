@@ -38,7 +38,7 @@ const COLOR_TEXT: Rgb = (238, 240, 244);
 const COLOR_DIM: Rgb = (148, 154, 168);
 const COLOR_INK: Rgb = (12, 16, 20);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CategoryTab {
     Games,
     Ports,
@@ -522,7 +522,7 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, key: Key, is_wide: bool) -> bool {
+    fn handle_key(&mut self, key: Key, cols: usize) -> bool {
         if !key.down { return false; }
 
         match &mut self.mode {
@@ -672,7 +672,7 @@ impl App {
                         if self.tab == CategoryTab::Downloaded {
                             self.handle_downloaded_nav(key.code);
                         } else {
-                            self.handle_catalog_nav(key.code, is_wide);
+                            self.handle_catalog_nav(key.code, cols);
                         }
                     }
                 }
@@ -702,36 +702,43 @@ impl App {
         self.load_catalog();
     }
 
-    fn handle_catalog_nav(&mut self, code: u16, is_wide: bool) {
+    fn handle_catalog_nav(&mut self, code: u16, cols: usize) {
         let n = self.items.len();
         if n == 0 { return; }
-        let step = if is_wide { 2 } else { 1 };
 
         match code {
             KEY_UP => {
-                if self.sel_idx >= step {
-                    self.sel_idx -= step;
+                if self.sel_idx >= cols {
+                    self.sel_idx -= cols;
                 }
             }
             KEY_DOWN => {
-                if self.sel_idx + step < n {
-                    self.sel_idx += step;
+                if self.sel_idx + cols < n {
+                    self.sel_idx += cols;
                 } else if self.sel_idx + 1 < n {
                     self.sel_idx = n - 1;
                 }
-                if self.sel_idx + step * 2 >= n {
+                if self.sel_idx + cols * 2 >= n {
                     self.maybe_load_more();
                 }
             }
             KEY_LEFT => {
-                if is_wide && self.sel_idx > 0 { self.sel_idx -= 1; }
+                if cols > 1 {
+                    if self.sel_idx > 0 { self.sel_idx -= 1; }
+                } else {
+                    self.switch_tab_prev();
+                }
             }
             KEY_RIGHT => {
-                if is_wide && self.sel_idx + 1 < n {
-                    self.sel_idx += 1;
-                    if self.sel_idx + step * 2 >= n {
-                        self.maybe_load_more();
+                if cols > 1 {
+                    if self.sel_idx + 1 < n {
+                        self.sel_idx += 1;
+                        if self.sel_idx + cols * 2 >= n {
+                            self.maybe_load_more();
+                        }
                     }
+                } else {
+                    self.switch_tab_next();
                 }
             }
             BTN_A => {
@@ -745,11 +752,12 @@ impl App {
             _ => {}
         }
 
-        let row = self.sel_idx / step;
+        let row = self.sel_idx / cols;
+        let visible_rows = if cols == 1 { 4 } else { 3 };
         if row < self.scroll_offset {
             self.scroll_offset = row;
-        } else if row >= self.scroll_offset + 3 {
-            self.scroll_offset = row - 2;
+        } else if row >= self.scroll_offset + visible_rows {
+            self.scroll_offset = row + 1 - visible_rows;
         }
     }
 
@@ -895,7 +903,7 @@ impl App {
         let margin_x = ui.px(24);
         // Adaptive layout: 1 column on TrimUI Brick Pro (1024x768 4:3) with large readable cards
         // 2 columns on TrimUI Smart Pro (1280x720 16:9)
-        let cols = if ui.is_brick { 1 } else { 2 };
+        let cols = ui.cols() as i32;
         let gap_x = ui.px(14);
         let col_w = (w - margin_x * 2 - (cols - 1) * gap_x) / cols;
         let card_h = if ui.is_brick { ui.px(114) } else { ui.px(98) };
@@ -1913,10 +1921,10 @@ fn main() {
         keys.clear();
         pads.poll(&mut keys);
 
-        let is_wide = ui.w() >= 980;
+        let cols = ui.cols();
         let mut exit = false;
         for k in keys.drain(..) {
-            if app.handle_key(k, is_wide) {
+            if app.handle_key(k, cols) {
                 exit = true;
                 break;
             }
@@ -1939,7 +1947,7 @@ fn main() {
                 let _ = std::fs::remove_file("/tmp/apkvision_key");
                 if let Ok(code) = key_str.trim().parse::<u16>() {
                     let k = Key { code, down: true, repeat: false };
-                    if app.handle_key(k, is_wide) {
+                    if app.handle_key(k, cols) {
                         break;
                     }
                 }
@@ -1947,5 +1955,72 @@ fn main() {
         }
 
         std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_app() -> App {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(PathBuf::from("/tmp"), tx, rx);
+        for i in 0..10 {
+            app.items.push(AppItem {
+                id: format!("{}", i),
+                title: format!("Game {}", i),
+                version: "v1.0".into(),
+                edition: "Full".into(),
+                url: format!("https://example.com/{}", i),
+                icon_url: None,
+            });
+        }
+        app
+    }
+
+    #[test]
+    fn test_brick_1col_nav_steps_by_one() {
+        let mut app = make_test_app();
+        assert_eq!(app.sel_idx, 0);
+
+        // On Brick Pro (cols = 1): UP/DOWN must move by exactly 1 item!
+        app.handle_catalog_nav(KEY_DOWN, 1);
+        assert_eq!(app.sel_idx, 1, "Down on 1-col layout must move by 1 item, not 2");
+
+        app.handle_catalog_nav(KEY_DOWN, 1);
+        assert_eq!(app.sel_idx, 2, "Second Down must reach item 2");
+
+        app.handle_catalog_nav(KEY_UP, 1);
+        assert_eq!(app.sel_idx, 1, "Up must move back to item 1");
+
+        app.handle_catalog_nav(KEY_UP, 1);
+        assert_eq!(app.sel_idx, 0, "Second Up must reach item 0");
+
+        app.handle_catalog_nav(KEY_UP, 1);
+        assert_eq!(app.sel_idx, 0, "Up at top must not underflow");
+
+        // LEFT / RIGHT on 1-col layout switch tabs
+        let tab0 = app.tab;
+        app.handle_catalog_nav(KEY_RIGHT, 1);
+        assert_ne!(app.tab, tab0, "Right on 1-col layout switches to next tab");
+    }
+
+    #[test]
+    fn test_smartpro_2col_nav_steps_by_two() {
+        let mut app = make_test_app();
+        assert_eq!(app.sel_idx, 0);
+
+        // On Smart Pro (cols = 2): DOWN moves down 1 row (2 items), RIGHT moves 1 column
+        app.handle_catalog_nav(KEY_RIGHT, 2);
+        assert_eq!(app.sel_idx, 1, "Right on 2-col layout moves to column 1");
+
+        app.handle_catalog_nav(KEY_DOWN, 2);
+        assert_eq!(app.sel_idx, 3, "Down on 2-col layout moves down 1 row (to item 3)");
+
+        app.handle_catalog_nav(KEY_LEFT, 2);
+        assert_eq!(app.sel_idx, 2, "Left on 2-col layout moves back to column 0");
+
+        app.handle_catalog_nav(KEY_UP, 2);
+        assert_eq!(app.sel_idx, 0, "Up on 2-col layout moves up 1 row (to item 0)");
     }
 }

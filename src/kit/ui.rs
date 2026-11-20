@@ -41,6 +41,7 @@ impl Ui {
     }
     pub fn w(&self) -> i32 { self.screen.width as i32 }
     pub fn h(&self) -> i32 { self.screen.height as i32 }
+    pub fn cols(&self) -> usize { if self.is_brick { 1 } else { 2 } }
     /// A design-space length (1280x720) in screen pixels.
     pub fn px(&self, v: i32) -> i32 { (v as f32 * self.s).round() as i32 }
 
