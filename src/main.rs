@@ -25,8 +25,12 @@ use std::time::{Duration, Instant};
 
 const BTN_L1: u16 = 310;
 const BTN_R1: u16 = 311;
+const BTN_L2: u16 = 312;
+const BTN_R2: u16 = 313;
 const BTN_SELECT: u16 = 314;
 const BTN_START: u16 = 315;
+const BTN_L3: u16 = 317;
+const BTN_R3: u16 = 318;
 
 const COLOR_SURFACE: Rgb = (26, 28, 35);
 const COLOR_RAISED: Rgb = (36, 39, 49);
@@ -162,6 +166,9 @@ struct App {
     images: HashMap<String, Image>,
     detail_screenshots: Vec<Image>,
     status_toast: Option<(String, Instant)>,
+    view_zoom: f32,
+    view_pan_x: f32,
+    view_pan_y: f32,
 }
 
 impl App {
@@ -187,6 +194,9 @@ impl App {
             images: HashMap::new(),
             detail_screenshots: Vec::new(),
             status_toast: None,
+            view_zoom: 1.0,
+            view_pan_x: 0.0,
+            view_pan_y: 0.0,
         }
     }
 
@@ -522,6 +532,36 @@ impl App {
         }
     }
 
+    fn update_analog(&mut self, axes: &crate::kit::input::AnalogAxes) {
+        if let ScreenMode::Detail { fullscreen_shot: true, .. } = self.mode {
+            // Right stick Y: Zoom in/out (deadzone 0.15)
+            // Stick up (negative Y) = zoom in, stick down (positive Y) = zoom out
+            if axes.right_y.abs() > 0.15 {
+                let dz = -axes.right_y * 0.045;
+                self.view_zoom = (self.view_zoom + dz).clamp(1.0, 4.0);
+                if self.view_zoom <= 1.02 {
+                    self.view_zoom = 1.0;
+                    self.view_pan_x = 0.0;
+                    self.view_pan_y = 0.0;
+                }
+            }
+
+            // Left stick X & Y: Pan / Move view (deadzone 0.15)
+            if self.view_zoom > 1.01 {
+                let pan_speed = 16.0 * self.view_zoom;
+                if axes.left_x.abs() > 0.15 {
+                    self.view_pan_x -= axes.left_x * pan_speed;
+                }
+                if axes.left_y.abs() > 0.15 {
+                    self.view_pan_y -= axes.left_y * pan_speed;
+                }
+            } else {
+                self.view_pan_x = 0.0;
+                self.view_pan_y = 0.0;
+            }
+        }
+    }
+
     fn handle_key(&mut self, key: Key, cols: usize) -> bool {
         if !key.down { return false; }
 
@@ -597,14 +637,67 @@ impl App {
 
                     if *fullscreen_shot {
                         match key.code {
+                            BTN_B | BTN_MENU => {
+                                self.view_zoom = 1.0;
+                                self.view_pan_x = 0.0;
+                                self.view_pan_y = 0.0;
+                                *fullscreen_shot = false;
+                            }
+                            BTN_A => {
+                                if self.view_zoom > 1.05 {
+                                    self.view_zoom = 1.0;
+                                    self.view_pan_x = 0.0;
+                                    self.view_pan_y = 0.0;
+                                } else {
+                                    *fullscreen_shot = false;
+                                }
+                            }
+                            BTN_SELECT | BTN_L3 | BTN_R3 => {
+                                self.view_zoom = 1.0;
+                                self.view_pan_x = 0.0;
+                                self.view_pan_y = 0.0;
+                                self.toast("Đã đặt lại 1.0x");
+                            }
+                            BTN_X | BTN_R1 | BTN_R2 => {
+                                self.view_zoom = (self.view_zoom + 0.35).min(4.0);
+                            }
+                            BTN_Y | BTN_L1 | BTN_L2 => {
+                                self.view_zoom = (self.view_zoom - 0.35).max(1.0);
+                                if self.view_zoom <= 1.05 {
+                                    self.view_zoom = 1.0;
+                                    self.view_pan_x = 0.0;
+                                    self.view_pan_y = 0.0;
+                                }
+                            }
                             KEY_LEFT => {
-                                if *sel_screenshot > 0 { *sel_screenshot -= 1; }
+                                if self.view_zoom > 1.05 {
+                                    self.view_pan_x += 50.0;
+                                } else if *sel_screenshot > 0 {
+                                    *sel_screenshot -= 1;
+                                    self.view_zoom = 1.0;
+                                    self.view_pan_x = 0.0;
+                                    self.view_pan_y = 0.0;
+                                }
                             }
                             KEY_RIGHT => {
-                                if *sel_screenshot + 1 < num_shots { *sel_screenshot += 1; }
+                                if self.view_zoom > 1.05 {
+                                    self.view_pan_x -= 50.0;
+                                } else if *sel_screenshot + 1 < num_shots {
+                                    *sel_screenshot += 1;
+                                    self.view_zoom = 1.0;
+                                    self.view_pan_x = 0.0;
+                                    self.view_pan_y = 0.0;
+                                }
                             }
-                            BTN_B | BTN_A | BTN_MENU => {
-                                *fullscreen_shot = false;
+                            KEY_UP => {
+                                if self.view_zoom > 1.05 {
+                                    self.view_pan_y += 50.0;
+                                }
+                            }
+                            KEY_DOWN => {
+                                if self.view_zoom > 1.05 {
+                                    self.view_pan_y -= 50.0;
+                                }
                             }
                             _ => {}
                         }
@@ -641,6 +734,9 @@ impl App {
                         }
                         BTN_A => {
                             if *focus_shots {
+                                self.view_zoom = 1.0;
+                                self.view_pan_x = 0.0;
+                                self.view_pan_y = 0.0;
                                 *fullscreen_shot = true;
                             } else if let Some(opt) = d.options.get(*sel_option).cloned() {
                                 let it = item.title.clone();
@@ -1208,31 +1304,40 @@ impl App {
         let (w, h) = (ui.w(), ui.h());
         ui.background();
 
+        let bar_h = if ui.is_brick { ui.px(50) } else { ui.px(44) };
+        let view_h = h - bar_h;
         let num_shots = d.screenshots.len().min(4);
+
         if let Some(su) = d.screenshots.get(img_idx) {
             let full_key = format!("{}_full", su);
             if let Some(cached_shot) = self.images.get(&full_key).or_else(|| self.images.get(su)) {
-                let ox = (w - cached_shot.w as i32) / 2;
-                let oy = (h - ui.px(44) - cached_shot.h as i32) / 2 + ui.px(8);
-                ui.image(ox, oy, cached_shot);
-                look::outline(ui, ox, oy, cached_shot.w as i32, cached_shot.h as i32, ui.px(6), ui.px(2), COLOR_RAISED, 0.9);
+                // Stretch to fit screen while strictly keeping aspect ratio, with analog zoom & pan
+                ui.draw_image_fitted(cached_shot, 0, 0, w, view_h, self.view_zoom, self.view_pan_x, self.view_pan_y);
             } else {
-                ui.text_center(w / 2, h / 2 - ui.px(20), "Đang tải ảnh chụp màn hình chất lượng cao...", 22, COLOR_TEXT);
+                ui.text_center(w / 2, view_h / 2 - ui.px(20), "Đang tải ảnh chụp màn hình...", 22, COLOR_TEXT);
             }
         }
 
         // Bottom control bar
-        let bar_h = if ui.is_brick { ui.px(48) } else { ui.px(44) };
         look::round(ui, 0, h - bar_h, w, bar_h, 0, COLOR_SURFACE, 1.0);
         look::line_h(ui, 0, h - bar_h, w, COLOR_RAISED);
 
-        let bar_font = if ui.is_brick { 20 } else { 18 };
-        let title_str = format!("{} — Ảnh {}/{}", item.title, img_idx + 1, num_shots);
-        ui.text(ui.px(20), h - bar_h + ui.px(12), &title_str, bar_font, COLOR_ACCENT);
+        let bar_font = if ui.is_brick { 18 } else { 16 };
+        let zoom_badge = if self.view_zoom > 1.05 {
+            format!("{:.1}x", self.view_zoom)
+        } else {
+            "1.0x (Chuẩn)".to_string()
+        };
+        let title_str = format!("{} • Ảnh {}/{} • Zoom: {}", item.title, img_idx + 1, num_shots, zoom_badge);
+        ui.text(ui.px(16), h - bar_h + ui.px(13), &title_str, bar_font, COLOR_ACCENT);
 
-        let nav_hint = "[D-pad Trái/Phải] Đổi ảnh   •   [B / A] Đóng xem ảnh";
+        let nav_hint = if self.view_zoom > 1.05 {
+            "[Cần Trái/D-pad] Di chuyển   •   [Cần Phải/X/Y] Zoom   •   [SELECT] 1.0x   •   [B] Đóng"
+        } else {
+            "[Cần Phải/X] Zoom   •   [D-pad Trái/Phải] Đổi ảnh   •   [B / A] Đóng"
+        };
         let nw = ui.measure(nav_hint, bar_font);
-        ui.text(w - nw - ui.px(20), h - bar_h + ui.px(12), nav_hint, bar_font, COLOR_DIM);
+        ui.text(w - nw - ui.px(16), h - bar_h + ui.px(13), nav_hint, bar_font, COLOR_DIM);
     }
 
     fn draw_confirm_modal(&self, ui: &mut Ui, item_title: &str, option_title: &str, file_name: &str, size_str: &str) {
@@ -1815,17 +1920,32 @@ fn main() {
         }
         save_frame(&mut app, &mut ui, 8);
 
-        // Scene 4: Fullscreen Screenshot 1
+        // Scene 4: Fullscreen Screenshot 1 (Default Fit Aspect Ratio)
         if let ScreenMode::Detail { fullscreen_shot, .. } = &mut app.mode {
             *fullscreen_shot = true;
         }
-        save_frame(&mut app, &mut ui, 16);
+        app.view_zoom = 1.0;
+        app.view_pan_x = 0.0;
+        app.view_pan_y = 0.0;
+        save_frame(&mut app, &mut ui, 10);
+
+        // Analog Zoom in to 1.8x
+        app.view_zoom = 1.8;
+        save_frame(&mut app, &mut ui, 8);
+
+        // Analog Pan left & right
+        app.view_pan_x = 120.0;
+        save_frame(&mut app, &mut ui, 6);
+        app.view_pan_x = -120.0;
+        save_frame(&mut app, &mut ui, 6);
+        app.view_pan_x = 0.0;
+        app.view_zoom = 1.0;
 
         // Fullscreen Screenshot 2
         if let ScreenMode::Detail { sel_screenshot, .. } = &mut app.mode {
             *sel_screenshot = 2;
         }
-        save_frame(&mut app, &mut ui, 16);
+        save_frame(&mut app, &mut ui, 12);
 
         // Return to Detail
         if let ScreenMode::Detail { fullscreen_shot, focus_shots, .. } = &mut app.mode {
@@ -1920,6 +2040,7 @@ fn main() {
 
         keys.clear();
         pads.poll(&mut keys);
+        app.update_analog(&pads.axes);
 
         let cols = ui.cols();
         let mut exit = false;
@@ -2022,5 +2143,58 @@ mod tests {
 
         app.handle_catalog_nav(KEY_UP, 2);
         assert_eq!(app.sel_idx, 0, "Up on 2-col layout moves up 1 row (to item 0)");
+    }
+
+    #[test]
+    fn test_fullscreen_screenshot_zoom_and_pan() {
+        let mut app = make_test_app();
+        app.mode = ScreenMode::Detail {
+            item: app.items[0].clone(),
+            detail: Some(AppDetail {
+                title: "Darkwatch".into(),
+                version: "v3.7".into(),
+                developer: "High Moon".into(),
+                category: "Port".into(),
+                description: "Test".into(),
+                note: None,
+                icon_url: None,
+                screenshots: vec!["shot1".into(), "shot2".into()],
+                options: vec![],
+            }),
+            sel_option: 0,
+            sel_screenshot: 0,
+            focus_shots: true,
+            fullscreen_shot: true,
+            loading: false,
+        };
+
+        assert_eq!(app.view_zoom, 1.0);
+        assert_eq!(app.view_pan_x, 0.0);
+
+        // Analog Right Stick UP: Zooms in
+        let axes_zoom_in = crate::kit::input::AnalogAxes {
+            left_x: 0.0,
+            left_y: 0.0,
+            right_x: 0.0,
+            right_y: -0.8, // Pushed UP -> zoom in
+        };
+        app.update_analog(&axes_zoom_in);
+        assert!(app.view_zoom > 1.0, "Right stick UP must increase zoom");
+
+        // Analog Left Stick LEFT: Pans view
+        let axes_pan_left = crate::kit::input::AnalogAxes {
+            left_x: -0.8, // Pushed LEFT -> shift view
+            left_y: 0.0,
+            right_x: 0.0,
+            right_y: 0.0,
+        };
+        app.update_analog(&axes_pan_left);
+        assert!(app.view_pan_x > 0.0, "Left stick LEFT must shift view to reveal left area");
+
+        // Button SELECT: Resets zoom and pan to 1.0x (0, 0)
+        let key_select = Key { code: BTN_SELECT, down: true, repeat: false };
+        app.handle_key(key_select, 1);
+        assert_eq!(app.view_zoom, 1.0, "SELECT must reset zoom to 1.0x");
+        assert_eq!(app.view_pan_x, 0.0, "SELECT must reset pan to 0");
     }
 }

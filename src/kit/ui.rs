@@ -191,5 +191,68 @@ impl Ui {
         }
     }
 
+    /// Draws an image inside a viewport `[view_x, view_y, view_w, view_h]`.
+    /// 1. Scales to fit viewport preserving aspect ratio (stretch keeping ratio).
+    /// 2. Applies `zoom` factor (1.0 .. 4.0).
+    /// 3. Centers and applies `pan_x`, `pan_y` offsets, clamped so image edges stay inside viewport.
+    pub fn draw_image_fitted(
+        &mut self,
+        img: &crate::kit::png::Image,
+        view_x: i32,
+        view_y: i32,
+        view_w: i32,
+        view_h: i32,
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+    ) {
+        if img.w == 0 || img.h == 0 || view_w <= 0 || view_h <= 0 {
+            return;
+        }
+
+        let fit_scale = (view_w as f32 / img.w as f32).min(view_h as f32 / img.h as f32);
+        let eff_scale = fit_scale * zoom.max(1.0);
+
+        let scaled_w = (img.w as f32 * eff_scale).round() as i32;
+        let scaled_h = (img.h as f32 * eff_scale).round() as i32;
+
+        let max_pan_x = ((scaled_w - view_w) / 2).max(0) as f32;
+        let max_pan_y = ((scaled_h - view_h) / 2).max(0) as f32;
+        let clamped_pan_x = pan_x.clamp(-max_pan_x, max_pan_x);
+        let clamped_pan_y = pan_y.clamp(-max_pan_y, max_pan_y);
+
+        let img_screen_x = view_x + (view_w - scaled_w) / 2 + clamped_pan_x.round() as i32;
+        let img_screen_y = view_y + (view_h - scaled_h) / 2 + clamped_pan_y.round() as i32;
+
+        let x0 = img_screen_x.max(view_x).max(0);
+        let x1 = (img_screen_x + scaled_w).min(view_x + view_w).min(self.screen.width as i32);
+        let y0 = img_screen_y.max(view_y).max(0);
+        let y1 = (img_screen_y + scaled_h).min(view_y + view_h).min(self.screen.height as i32);
+
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+
+        let off = self.screen.channel_offsets();
+        let sw = self.screen.width;
+        let img_w = img.w;
+        let img_h = img.h;
+        let inv_sw = img_w as f32 / scaled_w as f32;
+        let inv_sh = img_h as f32 / scaled_h as f32;
+
+        for py in y0..y1 {
+            let sy = (((py - img_screen_y) as f32 * inv_sh) as usize).min(img_h - 1);
+            let src_row = sy * img_w;
+            let dst_row = py as usize * sw;
+
+            for px in x0..x1 {
+                let sx = (((px - img_screen_x) as f32 * inv_sw) as usize).min(img_w - 1);
+                let p = &img.rgba[(src_row + sx) * 4..];
+                self.screen.canvas[dst_row + px as usize] =
+                    ((p[0] as u32) << off[0]) | ((p[1] as u32) << off[1]) | ((p[2] as u32) << off[2]);
+            }
+        }
+    }
+
     pub fn present(&mut self) { self.screen.present(); }
 }
