@@ -38,9 +38,50 @@ pub fn ca_args() -> Vec<String> {
 /// Fetch HTML from URL with curl
 pub fn fetch_html(url: &str) -> Result<String, String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L"]);
+    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L", "--compressed"]);
     cmd.args(ca_args());
     cmd.args(["-A", USER_AGENT]);
+    cmd.arg(url);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let output = cmd.output().map_err(|e| format!("curl execute error: {}", e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("curl failed with code {}", output.status) } else { err });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Fetch URL with custom HTTP headers and automatic decompression
+pub fn fetch_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L", "--compressed"]);
+    cmd.args(ca_args());
+    for (k, v) in headers {
+        cmd.args(["-H", &format!("{}: {}", k, v)]);
+    }
+    cmd.arg(url);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let output = cmd.output().map_err(|e| format!("curl execute error: {}", e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("curl failed with code {}", output.status) } else { err });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Send HTTP POST JSON request with headers and automatic decompression
+pub fn post_json(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L", "--compressed", "-X", "POST"]);
+    cmd.args(ca_args());
+    for (k, v) in headers {
+        cmd.args(["-H", &format!("{}: {}", k, v)]);
+    }
+    cmd.args(["--data-raw", body]);
     cmd.arg(url);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -85,7 +126,12 @@ pub fn query_file_size(url: &str) -> Option<u64> {
     cmd.args(["-sS", "-I", "-m", "10", "--connect-timeout", "6", "-L"]);
     cmd.args(ca_args());
     cmd.args(["-A", USER_AGENT]);
-    cmd.args(["-H", "Referer: https://apkvision.org/"]);
+    let referer = if url.contains("winudf.com") || url.contains("apkpure") {
+        "Referer: https://apkpure.com/"
+    } else {
+        "Referer: https://apkvision.org/"
+    };
+    cmd.args(["-H", referer]);
     cmd.arg(url);
 
     let output = cmd.output().ok()?;
@@ -142,7 +188,12 @@ pub fn start_download(
     cmd.args(["-fL", "-sS", "--retry", "3", "-C", "-", "-m", "7200", "--connect-timeout", "15"]);
     cmd.args(ca_args());
     cmd.args(["-A", USER_AGENT]);
-    cmd.args(["-H", "Referer: https://apkvision.org/"]);
+    let referer = if url.contains("winudf.com") || url.contains("apkpure") {
+        "Referer: https://apkpure.com/"
+    } else {
+        "Referer: https://apkvision.org/"
+    };
+    cmd.args(["-H", referer]);
     cmd.arg("-o").arg(&part_path).arg(url);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
