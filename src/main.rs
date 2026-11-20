@@ -913,9 +913,9 @@ impl App {
 
         let total_items = self.items.len();
 
-        // Priority 1: Currently visible items in viewport
+        // Priority 1: Currently visible items in viewport (including partial peek row at bottom)
         let vis_start = start_row * cols;
-        let vis_end = ((start_row + visible_rows) * cols).min(total_items);
+        let vis_end = ((start_row + visible_rows + 1) * cols).min(total_items);
 
         // Priority 2: Lookahead items (about to enter viewport when scrolling down)
         let ahead_start = vis_end;
@@ -1095,7 +1095,7 @@ impl App {
     fn draw_catalog_grid(&self, ui: &mut Ui) {
         let (w, h) = (ui.w(), ui.h());
         let top_y = if ui.is_brick { ui.px(84) } else { ui.px(78) };
-        let bottom_y = h - ui.px(54);
+        let bottom_y = h - ui.px(56);
 
         if self.loading {
             ui.text_center(w / 2, h / 2 - ui.px(20), "Đang tải dữ liệu từ APKVision...", 24, COLOR_TEXT);
@@ -1129,12 +1129,14 @@ impl App {
         let icon_sz = if ui.is_brick { ui.px(80) } else { ui.px(72) };
 
         let start_row = self.scroll_offset;
-        let rows_to_draw = self.catalog_visible_rows(ui.cols());
+        // In virtualized list, render all rows that intersect the viewport down to bottom bar,
+        // so the user sees the partial peek of the next row indicating more content below!
+        let max_rows = ((bottom_y - top_y + row_slot - 1) / row_slot) as usize + 1;
 
-        for r in 0..rows_to_draw {
+        for r in 0..max_rows {
             let row_idx = start_row + r;
             let cy = top_y + r as i32 * row_slot;
-            if cy + card_h > bottom_y { break; }
+            if cy >= bottom_y { break; }
 
             for c in 0..cols {
                 let item_idx = row_idx * (cols as usize) + (c as usize);
@@ -1203,13 +1205,14 @@ impl App {
         let total_items = self.items.len();
         let total_rows = (total_items + cols as usize - 1) / cols as usize;
         let track_h = bottom_y - top_y;
-        look::scrollbar(ui, w - ui.px(16), top_y, track_h, start_row, rows_to_draw, total_rows);
+        let full_visible_rows = self.catalog_visible_rows(ui.cols());
+        look::scrollbar(ui, w - ui.px(16), top_y, track_h, start_row, full_visible_rows, total_rows);
     }
 
     fn draw_downloaded_list(&self, ui: &mut Ui) {
         let (w, h) = (ui.w(), ui.h());
         let top_y = ui.px(80);
-        let bottom_y = h - ui.px(64);
+        let bottom_y = h - ui.px(56);
 
         if self.downloaded_files.is_empty() {
             let empty_msg = format!("Chưa có file nào trong thư mục:\n{}", self.inbox.display());
@@ -1223,18 +1226,20 @@ impl App {
         let row_h = if ui.is_brick { ui.px(58) } else { ui.px(50) };
         let gap = ui.px(8);
         let slot_h = row_h + gap;
-        let rows_to_draw = self.downloaded_visible_rows(ui.cols());
+        let full_visible_rows = self.downloaded_visible_rows(ui.cols());
 
         let name_font = if ui.is_brick { 24 } else { 21 };
         let badge_font = if ui.is_brick { 20 } else { 18 };
         let size_font = if ui.is_brick { 22 } else { 19 };
 
         let start_idx = self.download_scroll_offset;
-        let end_idx = (start_idx + rows_to_draw).min(self.downloaded_files.len());
+        let max_rows = ((bottom_y - top_y + slot_h - 1) / slot_h) as usize + 1;
+        let end_idx = (start_idx + max_rows).min(self.downloaded_files.len());
 
         for (row_pos, idx) in (start_idx..end_idx).enumerate() {
             let file = &self.downloaded_files[idx];
             let ry = top_y + row_pos as i32 * slot_h;
+            if ry >= bottom_y { break; }
             let is_sel = idx == self.sel_download_idx;
 
             let fill = if is_sel { COLOR_RAISED } else { COLOR_SURFACE };
@@ -1261,7 +1266,7 @@ impl App {
 
         // Draw scrollbar for downloaded files list
         let track_h = bottom_y - top_y;
-        look::scrollbar(ui, w - ui.px(16), top_y, track_h, start_idx, rows_to_draw, self.downloaded_files.len());
+        look::scrollbar(ui, w - ui.px(16), top_y, track_h, start_idx, full_visible_rows, self.downloaded_files.len());
     }
 
     fn draw_detail_view(&self, ui: &mut Ui, item: &AppItem, detail: Option<&AppDetail>, sel_option: usize, sel_screenshot: usize, focus_shots: bool, show_desc_modal: bool, desc_scroll: usize, loading: bool) {
