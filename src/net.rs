@@ -38,7 +38,7 @@ pub fn ca_args() -> Vec<String> {
 /// Fetch HTML from URL with curl
 pub fn fetch_html(url: &str) -> Result<String, String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L", "--compressed"]);
+    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L"]);
     cmd.args(ca_args());
     cmd.args(["-A", USER_AGENT]);
     cmd.arg(url);
@@ -53,10 +53,10 @@ pub fn fetch_html(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Fetch URL with custom HTTP headers and automatic decompression
+/// Fetch URL with custom HTTP headers
 pub fn fetch_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L", "--compressed"]);
+    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L"]);
     cmd.args(ca_args());
     for (k, v) in headers {
         cmd.args(["-H", &format!("{}: {}", k, v)]);
@@ -73,10 +73,10 @@ pub fn fetch_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<String,
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Send HTTP POST JSON request with headers and automatic decompression
+/// Send HTTP POST JSON request with headers
 pub fn post_json(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L", "--compressed", "-X", "POST"]);
+    cmd.args(["-fsS", "-m", "20", "--connect-timeout", "10", "-L", "-X", "POST"]);
     cmd.args(ca_args());
     for (k, v) in headers {
         cmd.args(["-H", &format!("{}: {}", k, v)]);
