@@ -20,6 +20,19 @@ const EXT_INFO: &str = "{\"ext_info\":\"{\\\"gaid\\\":\\\"\\\",\\\"oaid\\\":\\\"
 
 const SEQUENCE: &str = "d21fa62b-6842-45e0-811c-d78810e74f88";
 
+/// Parse a numeric u64 from a JSON value that can be either an integer or a string
+pub fn parse_json_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(n) = s.trim().parse::<u64>() {
+            return Some(n);
+        }
+    }
+    None
+}
+
 /// Standard RFC 1321 MD5 hash calculation
 pub fn md5(data: &[u8]) -> String {
     let mut a: u32 = 0x67452301;
@@ -147,6 +160,13 @@ fn parse_search_response(json_str: &str) -> Result<Vec<AppItem>, String> {
         for sec in sections {
             if let Some(data_arr) = sec["data"].as_array() {
                 for item in data_arr {
+                    // Filter ads and sponsored promotions
+                    if item["ad"].as_bool() == Some(true)
+                        || item["ad_source_type"].as_i64().unwrap_or(0) != 0
+                    {
+                        continue;
+                    }
+
                     let ai = &item["app_info"];
                     let pkg = ai["package_name"].as_str()
                         .or_else(|| item["package_name"].as_str())
@@ -155,7 +175,6 @@ fn parse_search_response(json_str: &str) -> Result<Vec<AppItem>, String> {
                     if pkg.is_empty() || seen_pkgs.contains(pkg) {
                         continue;
                     }
-                    seen_pkgs.insert(pkg.to_string());
 
                     let title = ai["title"].as_str()
                         .or_else(|| item["title"].as_str())
@@ -163,18 +182,29 @@ fn parse_search_response(json_str: &str) -> Result<Vec<AppItem>, String> {
                         .trim()
                         .to_string();
 
+                    // Filter out generic single-word spam placeholder titles like "games", "game"
+                    let title_lower = title.to_lowercase();
+                    if title_lower == "games" || title_lower == "game" {
+                        continue;
+                    }
+
+                    seen_pkgs.insert(pkg.to_string());
+
                     let ver = ai["version_name"].as_str()
                         .or_else(|| item["version_name"].as_str())
                         .unwrap_or("")
                         .to_string();
 
-                    let icon_url = ai["icon_url"].as_str()
-                        .or_else(|| ai["icon"]["thumbnail"]["url"].as_str())
+                    let icon_url = ai["icon"]["thumbnail"]["url"].as_str()
+                        .or_else(|| ai["icon"]["original"]["url"].as_str())
+                        .or_else(|| ai["icon_url"].as_str())
                         .or_else(|| item["icon_url"].as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
                         .map(|s| s.to_string());
 
-                    let size_bytes = ai["asset"]["size"].as_u64()
-                        .or_else(|| item["asset"]["size"].as_u64())
+                    let size_bytes = parse_json_u64(&ai["asset"]["size"])
+                        .or_else(|| parse_json_u64(&item["asset"]["size"]))
                         .unwrap_or(0);
 
                     let edition = if size_bytes > 0 {
@@ -246,15 +276,18 @@ pub fn fetch_detail(pkg_name: &str) -> Result<AppDetail, String> {
 
     let note = d["whatsnew"].as_str().map(|s| s.trim().to_string());
 
-    let icon_url = d["icon"]["original"]["url"].as_str()
-        .or_else(|| d["icon"]["thumbnail"]["url"].as_str())
+    let icon_url = d["icon"]["thumbnail"]["url"].as_str()
+        .or_else(|| d["icon"]["original"]["url"].as_str())
         .or_else(|| d["icon_url"].as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
     let mut screenshots = Vec::new();
     if let Some(arr) = d["screenshots"].as_array() {
         for s in arr {
             if let Some(u) = s["thumbnail"]["url"].as_str().or_else(|| s["original"]["url"].as_str()) {
+                let u = u.trim();
                 if !u.is_empty() {
                     screenshots.push(u.to_string());
                 }
@@ -267,7 +300,7 @@ pub fn fetch_detail(pkg_name: &str) -> Result<AppDetail, String> {
     if let Some(dl_url) = asset["url"].as_str() {
         if !dl_url.is_empty() {
             let kind = asset["type"].as_str().unwrap_or("APK").to_uppercase();
-            let size = asset["size"].as_u64().unwrap_or(0);
+            let size = parse_json_u64(&asset["size"]).unwrap_or(0);
             let ext = kind.to_lowercase();
             let safe_title = title.replace(' ', "-").replace('/', "-");
             let filename = format!("{}-{}.{}", safe_title, version, ext);
@@ -321,7 +354,7 @@ fn fetch_history_versions(pkg: &str, app_title: &str) -> Result<Vec<DownloadOpti
             if let Some(dl_url) = asset["url"].as_str() {
                 if !dl_url.is_empty() {
                     let kind = asset["type"].as_str().unwrap_or("APK").to_uppercase();
-                    let size = asset["size"].as_u64().unwrap_or(0);
+                    let size = parse_json_u64(&asset["size"]).unwrap_or(0);
                     let ext = kind.to_lowercase();
                     let safe_title = app_title.replace(' ', "-").replace('/', "-");
                     let filename = format!("{}-{}.{}", safe_title, ver_name, ext);
@@ -372,6 +405,15 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_json_u64() {
+        assert_eq!(parse_json_u64(&serde_json::json!(123456789u64)), Some(123456789));
+        assert_eq!(parse_json_u64(&serde_json::json!("123456789")), Some(123456789));
+        assert_eq!(parse_json_u64(&serde_json::json!("  98765  ")), Some(98765));
+        assert_eq!(parse_json_u64(&serde_json::json!(null)), None);
+        assert_eq!(parse_json_u64(&serde_json::json!("not_a_number")), None);
+    }
+
+    #[test]
     fn test_parse_search_json() {
         let sample = r#"{
             "data": {
@@ -380,12 +422,35 @@ mod tests {
                         "type": "search_result_common_rank_app_bar",
                         "data": [
                             {
+                                "ad": false,
+                                "ad_source_type": 0,
                                 "app_info": {
                                     "title": "PPSSPP",
                                     "package_name": "org.ppsspp.ppsspp",
                                     "version_name": "v1.20.4",
-                                    "icon_url": "https://image.winudf.com/icon.png",
-                                    "asset": { "size": 25075045 }
+                                    "icon_url": "",
+                                    "icon": {
+                                        "thumbnail": {
+                                            "url": "https://image.winudf.com/icon.png"
+                                        }
+                                    },
+                                    "asset": { "size": "25075045" }
+                                }
+                            },
+                            {
+                                "ad": true,
+                                "ad_source_type": 1,
+                                "app_info": {
+                                    "title": "Ad App",
+                                    "package_name": "com.ad.app"
+                                }
+                            },
+                            {
+                                "ad": false,
+                                "ad_source_type": 0,
+                                "app_info": {
+                                    "title": "games",
+                                    "package_name": "com.spam.games"
                                 }
                             }
                         ]
@@ -399,6 +464,7 @@ mod tests {
         assert_eq!(items[0].id, "org.ppsspp.ppsspp");
         assert_eq!(items[0].version, "v1.20.4");
         assert_eq!(items[0].url, "apkpure://org.ppsspp.ppsspp");
+        assert_eq!(items[0].icon_url, Some("https://image.winudf.com/icon.png".to_string()));
         assert!(items[0].edition.contains("MB"));
     }
 }
