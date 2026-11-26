@@ -139,6 +139,7 @@ struct DownloadedFile {
     bytes: u64,
 }
 
+#[derive(Clone)]
 enum ScreenMode {
     Catalog,
     Detail {
@@ -203,6 +204,7 @@ struct App {
     sel_download_idx: usize,
     download_scroll_offset: usize,
     mode: ScreenMode,
+    return_mode: Option<Box<ScreenMode>>,
     rx: Option<Receiver<WorkerMsg>>,
     tx: std::sync::mpsc::Sender<WorkerMsg>,
     images: HashMap<String, Image>,
@@ -237,6 +239,7 @@ impl App {
             sel_download_idx: 0,
             download_scroll_offset: 0,
             mode: ScreenMode::Catalog,
+            return_mode: None,
             rx: Some(rx),
             tx,
             images: HashMap::new(),
@@ -471,6 +474,7 @@ impl App {
             }
         }
         self.detail_screenshots.clear();
+        self.return_mode = None;
         self.mode = ScreenMode::Detail {
             item,
             detail: None,
@@ -504,6 +508,9 @@ impl App {
                 let clean = item_title.replace(' ', "-").replace('/', "-");
                 format!("{}.{}", clean, opt.kind.to_lowercase())
             });
+            if matches!(self.mode, ScreenMode::Detail { .. }) {
+                self.return_mode = Some(Box::new(self.mode.clone()));
+            }
             self.mode = ScreenMode::ConfirmDownload {
                 item_title,
                 option_title: opt.title,
@@ -692,9 +699,11 @@ impl App {
                                     .unwrap_or_else(|| "N/A".into());
                                 let size_bytes = parse_size_to_bytes(&size_str);
                                 let opt_title = opt.map(|o| o.title.clone()).unwrap_or_else(|| "APK".into());
+                                let item_title = item.title.clone();
 
+                                self.return_mode = Some(Box::new(self.mode.clone()));
                                 self.mode = ScreenMode::ConfirmDownload {
-                                    item_title: item.title.clone(),
+                                    item_title,
                                     option_title: opt_title,
                                     direct_url,
                                     file_name,
@@ -704,6 +713,9 @@ impl App {
                             }
                         }
                         Err(e) => {
+                            if matches!(self.mode, ScreenMode::Detail { .. }) {
+                                self.return_mode = Some(Box::new(self.mode.clone()));
+                            }
                             self.mode = ScreenMode::Message {
                                 title: "Không thể lấy link".into(),
                                 message: format!("Lỗi: {}", e),
@@ -812,7 +824,7 @@ impl App {
 
             ScreenMode::Message { .. } => {
                 if key.code == BTN_A || key.code == BTN_B || key.code == BTN_START {
-                    self.mode = ScreenMode::Catalog;
+                    self.mode = self.return_mode.take().map(|b| *b).unwrap_or(ScreenMode::Catalog);
                 }
                 return false;
             }
@@ -825,7 +837,7 @@ impl App {
                     let sb = *size_bytes;
                     self.start_download(it, du, fn_str, sb);
                 } else if key.code == BTN_B {
-                    self.mode = ScreenMode::Catalog;
+                    self.mode = self.return_mode.take().map(|b| *b).unwrap_or(ScreenMode::Catalog);
                 }
                 return false;
             }
@@ -2992,5 +3004,56 @@ mod tests {
             }
             _ => panic!("Direct download option must immediately open ConfirmDownload modal"),
         }
+    }
+
+    #[test]
+    fn test_popup_back_returns_to_detail() {
+        let mut app = make_test_app();
+        let item = AppItem {
+            id: "1".into(),
+            title: "Stardew Valley".into(),
+            version: "1.6".into(),
+            edition: "Mod".into(),
+            url: "https://apkaward.com/stardew-valley".into(),
+            icon_url: None,
+        };
+        let opt = DownloadOption {
+            title: "Download".into(),
+            kind: "APK".into(),
+            size: "297 MB".into(),
+            size_bytes: 311_427_072,
+            note: None,
+            page_url: "https://apkaward.com/2289/download/sv".into(),
+            direct_url: Some("https://dl71.apkawards.com/sv.apk".into()),
+            filename: Some("sv.apk".into()),
+        };
+        app.mode = ScreenMode::Detail {
+            item: item.clone(),
+            detail: Some(AppDetail {
+                title: "Stardew Valley".into(),
+                version: "1.6".into(),
+                developer: "ConcernedApe".into(),
+                category: "RPG".into(),
+                description: "Farm RPG".into(),
+                note: None,
+                icon_url: None,
+                screenshots: vec![],
+                options: vec![opt.clone()],
+            }),
+            sel_option: 0,
+            sel_screenshot: 0,
+            focus_shots: false,
+            fullscreen_shot: false,
+            show_desc_modal: false,
+            desc_scroll: 0,
+            loading: false,
+        };
+
+        app.resolve_and_confirm("Stardew Valley".into(), opt);
+        assert!(matches!(app.mode, ScreenMode::ConfirmDownload { .. }));
+
+        // Pressing B on ConfirmDownload must return to Detail, not Catalog
+        app.handle_key(Key { code: BTN_B, down: true, repeat: false }, 2);
+        assert!(matches!(app.mode, ScreenMode::Detail { .. }), "Back from ConfirmDownload must return to Detail");
     }
 }
