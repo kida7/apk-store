@@ -268,6 +268,11 @@ impl App {
             return;
         }
         self.source = self.source.next();
+        if self.source == StoreSource::ApkAward {
+            std::thread::spawn(|| {
+                apkaward::warm_cache();
+            });
+        }
         let toast_msg = format!("Đã chuyển sang nguồn: {}", self.source.name());
         self.toast(&toast_msg);
         self.load_catalog();
@@ -301,6 +306,13 @@ impl App {
     fn load_catalog(&mut self) {
         if self.tab == CategoryTab::Downloaded {
             self.refresh_downloaded();
+            return;
+        }
+        if self.tab == CategoryTab::Search && self.search_query.trim().is_empty() {
+            self.loading = false;
+            self.loading_more = false;
+            self.has_more = false;
+            self.items.clear();
             return;
         }
 
@@ -1031,7 +1043,13 @@ impl App {
 
     fn handle_catalog_nav(&mut self, code: u16, cols: usize) {
         let n = self.items.len();
-        if n == 0 { return; }
+        if n == 0 {
+            if self.tab == CategoryTab::Search && code == BTN_A {
+                self.kb.reset(&self.search_query);
+                self.mode = ScreenMode::Keyboard;
+            }
+            return;
+        }
 
         match code {
             KEY_UP => {

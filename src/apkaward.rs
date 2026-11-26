@@ -142,6 +142,11 @@ fn split_emo(emo: &str) -> (String, String) {
     }
 }
 
+/// Pre-warm the APKAward sitemap URL index in background
+pub fn warm_cache() {
+    let _ = get_or_build_url_index();
+}
+
 /// Build or load cached list of APKAward post URLs from sitemaps
 fn get_or_build_url_index() -> Result<Vec<String>, String> {
     {
@@ -182,10 +187,9 @@ fn get_or_build_url_index() -> Result<Vec<String>, String> {
         pos = abs;
     }
 
-    // Fetch up to 48 most recent monthly sitemaps in parallel (covers ~4 years of updates)
-    sub_sitemaps.truncate(48);
+    // Fetch all monthly post sitemaps in parallel (16 threads) and cache to /tmp
     let mut all_urls = Vec::new();
-    let chunk_size = 8;
+    let chunk_size = 16;
     for chunk in sub_sitemaps.chunks(chunk_size) {
         let mut handles = Vec::new();
         for sm_url in chunk {
