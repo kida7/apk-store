@@ -3,6 +3,7 @@
 //! Compatible with both TrimUI Smart Pro (1280x720) and TrimUI Brick (1024x768).
 #![allow(dead_code, unused_imports, unused_variables)]
 
+mod apkaward;
 mod apkpure;
 mod crawler;
 mod kb;
@@ -47,6 +48,7 @@ const COLOR_INK: Rgb = (12, 16, 20);
 pub enum StoreSource {
     ApkVision,
     ApkPure,
+    ApkAward,
 }
 
 impl StoreSource {
@@ -54,6 +56,23 @@ impl StoreSource {
         match self {
             StoreSource::ApkVision => "APKVision",
             StoreSource::ApkPure => "APKPure",
+            StoreSource::ApkAward => "APKAward",
+        }
+    }
+
+    pub fn next(&self) -> StoreSource {
+        match self {
+            StoreSource::ApkVision => StoreSource::ApkPure,
+            StoreSource::ApkPure => StoreSource::ApkAward,
+            StoreSource::ApkAward => StoreSource::ApkVision,
+        }
+    }
+
+    pub fn color(&self) -> Rgb {
+        match self {
+            StoreSource::ApkVision => COLOR_ACCENT,
+            StoreSource::ApkPure => COLOR_GREEN,
+            StoreSource::ApkAward => COLOR_YELLOW,
         }
     }
 }
@@ -156,9 +175,9 @@ enum ScreenMode {
 }
 
 enum WorkerMsg {
-    CatalogLoaded(Result<Vec<AppItem>, String>),
-    MoreLoaded(Result<Vec<AppItem>, String>, usize),
-    DetailLoaded(Result<AppDetail, String>),
+    CatalogLoaded(u64, Result<Vec<AppItem>, String>),
+    MoreLoaded(u64, Result<Vec<AppItem>, String>, usize),
+    DetailLoaded(u64, Result<AppDetail, String>),
     DirectResolved(Result<(String, String, Option<String>), String>),
     DownloadTick(DownloadProgress),
     ImageLoaded(String, Image),
@@ -170,6 +189,8 @@ struct App {
     source: StoreSource,
     tab: CategoryTab,
     page: usize,
+    catalog_req_id: u64,
+    detail_req_id: u64,
     items: Vec<AppItem>,
     sel_idx: usize,
     scroll_offset: usize,
@@ -202,6 +223,8 @@ impl App {
             source: StoreSource::ApkVision,
             tab: CategoryTab::Games,
             page: 1,
+            catalog_req_id: 0,
+            detail_req_id: 0,
             items: Vec::new(),
             sel_idx: 0,
             scroll_offset: 0,
@@ -244,10 +267,7 @@ impl App {
             self.toast("Đang ở mục 'Đã tải về'. Chuyển tab để đổi nguồn.");
             return;
         }
-        self.source = match self.source {
-            StoreSource::ApkVision => StoreSource::ApkPure,
-            StoreSource::ApkPure => StoreSource::ApkVision,
-        };
+        self.source = self.source.next();
         let toast_msg = format!("Đã chuyển sang nguồn: {}", self.source.name());
         self.toast(&toast_msg);
         self.load_catalog();
@@ -288,6 +308,9 @@ impl App {
         self.has_more = true;
         self.loading_more = false;
         self.pending_images.clear();
+        self.failed_images.clear();
+        self.catalog_req_id = self.catalog_req_id.wrapping_add(1);
+        let req_id = self.catalog_req_id;
 
         let source = self.source;
         let tab = self.tab;
@@ -329,8 +352,25 @@ impl App {
                         apkpure::fetch_catalog(cat_key, 1)
                     }
                 }
+                StoreSource::ApkAward => {
+                    if tab == CategoryTab::Search {
+                        if query.is_empty() {
+                            return;
+                        }
+                        apkaward::search_apps(&query, 1)
+                    } else {
+                        let cat_key = match tab {
+                            CategoryTab::Games => "games",
+                            CategoryTab::Ports => "ports",
+                            CategoryTab::Apps => "apps",
+                            CategoryTab::Top100 => "top",
+                            _ => "games",
+                        };
+                        apkaward::fetch_catalog(cat_key, 1)
+                    }
+                }
             };
-            let _ = tx.send(WorkerMsg::CatalogLoaded(res));
+            let _ = tx.send(WorkerMsg::CatalogLoaded(req_id, res));
         });
     }
 
@@ -343,6 +383,7 @@ impl App {
         }
 
         let next_page = self.page + 1;
+        let req_id = self.catalog_req_id;
         let source = self.source;
         let tab = self.tab;
         let query = self.search_query.clone();
@@ -379,8 +420,23 @@ impl App {
                         apkpure::fetch_catalog(cat_key, next_page)
                     }
                 }
+                StoreSource::ApkAward => {
+                    if tab == CategoryTab::Search {
+                        if query.is_empty() { return; }
+                        apkaward::search_apps(&query, next_page)
+                    } else {
+                        let cat_key = match tab {
+                            CategoryTab::Games => "games",
+                            CategoryTab::Ports => "ports",
+                            CategoryTab::Apps => "apps",
+                            CategoryTab::Top100 => "top",
+                            _ => "games",
+                        };
+                        apkaward::fetch_catalog(cat_key, next_page)
+                    }
+                }
             };
-            let _ = tx.send(WorkerMsg::MoreLoaded(res, next_page));
+            let _ = tx.send(WorkerMsg::MoreLoaded(req_id, res, next_page));
         });
     }
 
@@ -415,13 +471,18 @@ impl App {
             loading: true,
         };
 
+        self.detail_req_id = self.detail_req_id.wrapping_add(1);
+        let req_id = self.detail_req_id;
+
         std::thread::spawn(move || {
             let res = if url.starts_with("apkpure://") {
                 apkpure::fetch_detail(&url)
+            } else if url.contains("apkaward.com") {
+                apkaward::fetch_detail(&url)
             } else {
                 net::fetch_html(&url).map(|html| crawler::parse_detail(&html, &url))
             };
-            let _ = tx.send(WorkerMsg::DetailLoaded(res));
+            let _ = tx.send(WorkerMsg::DetailLoaded(req_id, res));
         });
     }
 
@@ -448,7 +509,12 @@ impl App {
 
         std::thread::spawn(move || {
             let res = net::fetch_html(&page_url).and_then(|html| {
-                crawler::parse_direct_download(&html).ok_or_else(|| "Không tìm thấy link tải trực tiếp".to_string())
+                let parsed = if page_url.contains("apkaward.com") {
+                    apkaward::parse_direct_download(&html)
+                } else {
+                    crawler::parse_direct_download(&html)
+                };
+                parsed.ok_or_else(|| "Không tìm thấy link tải trực tiếp".to_string())
             });
             let _ = tx.send(WorkerMsg::DirectResolved(res));
         });
@@ -503,7 +569,10 @@ impl App {
 
         for msg in msgs {
             match msg {
-                WorkerMsg::CatalogLoaded(res) => {
+                WorkerMsg::CatalogLoaded(req_id, res) => {
+                    if req_id != self.catalog_req_id {
+                        continue;
+                    }
                     self.loading = false;
                     match res {
                         Ok(items) => {
@@ -520,7 +589,10 @@ impl App {
                         }
                     }
                 }
-                WorkerMsg::MoreLoaded(res, next_page) => {
+                WorkerMsg::MoreLoaded(req_id, res, next_page) => {
+                    if req_id != self.catalog_req_id {
+                        continue;
+                    }
                     self.loading_more = false;
                     match res {
                         Ok(new_items) => {
@@ -541,13 +613,39 @@ impl App {
                         }
                     }
                 }
-                WorkerMsg::DetailLoaded(res) => {
-                    if let ScreenMode::Detail { detail, loading, .. } = &mut self.mode {
+                WorkerMsg::DetailLoaded(req_id, res) => {
+                    if req_id != self.detail_req_id {
+                        continue;
+                    }
+                    if let ScreenMode::Detail { item, detail, loading, .. } = &mut self.mode {
                         *loading = false;
                         match res {
                             Ok(d) => {
-                                // Load screenshots in background (up to 4)
+                                // Ensure detail icon is fetched if item lacked one
+                                if item.icon_url.is_none() {
+                                    if let Some(ref diu) = d.icon_url {
+                                        item.icon_url = Some(diu.clone());
+                                        if !self.images.contains_key(diu) && !self.pending_images.contains(diu) {
+                                            self.pending_images.insert(diu.clone());
+                                            let iu_clone = diu.clone();
+                                            let tx = self.tx.clone();
+                                            std::thread::spawn(move || {
+                                                if let Some(img) = net::fetch_image(&iu_clone) {
+                                                    let resized = img.resized(72, 72);
+                                                    let _ = tx.send(WorkerMsg::ImageLoaded(iu_clone, resized));
+                                                } else {
+                                                    let _ = tx.send(WorkerMsg::ImageFailed(iu_clone));
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                // Load screenshots in background (up to 4), skipping already cached ones
                                 for shot_url in d.screenshots.iter().take(4) {
+                                    if self.images.contains_key(shot_url) || self.pending_images.contains(shot_url) {
+                                        continue;
+                                    }
+                                    self.pending_images.insert(shot_url.clone());
                                     let su = shot_url.clone();
                                     let tx = self.tx.clone();
                                     std::thread::spawn(move || {
@@ -1163,26 +1261,36 @@ impl App {
         let store_x = start_x + ui.measure("APK", logo_sz) + ui.px(6);
         ui.text(store_x, start_y + ui.px(2), "STORE", store_sz, COLOR_TEXT);
 
-        // Source selector badge
+        // Compact 3-source selector badge (fits cleanly on both 1024px Brick and 1280px Smart Pro)
         let src_font = if ui.is_brick { 18 } else { 16 };
         let src_h = if ui.is_brick { ui.px(34) } else { ui.px(30) };
         let src_y = (header_h - src_h) / 2;
-        let v_sel = self.source == StoreSource::ApkVision;
-        let vw = ui.measure("APKVision", src_font) + ui.px(14);
-        let pw = ui.measure("APKPure", src_font) + ui.px(14);
-        let src_box_w = vw + pw + ui.px(4);
+        let src_color = self.source.color();
+        let src_name = self.source.name();
+        let dots_w = ui.px(30);
+        let src_box_w = dots_w + ui.measure(src_name, src_font) + ui.px(16);
         let src_box_x = store_x + ui.measure("STORE", store_sz) + ui.px(14);
 
-        look::round(ui, src_box_x, src_y, src_box_w, src_h, ui.px(6), COLOR_RAISED, 0.9);
-        if v_sel {
-            look::round(ui, src_box_x + ui.px(2), src_y + ui.px(2), vw - ui.px(2), src_h - ui.px(4), ui.px(5), COLOR_ACCENT, 1.0);
-            ui.text_center(src_box_x + vw / 2, src_y + (src_h - src_font) / 2 - ui.px(1), "APKVision", src_font, COLOR_INK);
-            ui.text_center(src_box_x + vw + pw / 2, src_y + (src_h - src_font) / 2 - ui.px(1), "APKPure", src_font, COLOR_DIM);
-        } else {
-            look::round(ui, src_box_x + vw + ui.px(2), src_y + ui.px(2), pw - ui.px(2), src_h - ui.px(4), ui.px(5), COLOR_GREEN, 1.0);
-            ui.text_center(src_box_x + vw / 2, src_y + (src_h - src_font) / 2 - ui.px(1), "APKVision", src_font, COLOR_DIM);
-            ui.text_center(src_box_x + vw + pw / 2, src_y + (src_h - src_font) / 2 - ui.px(1), "APKPure", src_font, COLOR_INK);
+        look::round(ui, src_box_x, src_y, src_box_w, src_h, ui.px(6), src_color, 1.0);
+        let active_idx = match self.source {
+            StoreSource::ApkVision => 0,
+            StoreSource::ApkPure => 1,
+            StoreSource::ApkAward => 2,
+        };
+        for i in 0..3 {
+            let dot_r = ui.px(3);
+            let dot_x = src_box_x + ui.px(10) + (i as i32) * ui.px(9);
+            let dot_y = src_y + src_h / 2 - dot_r;
+            let dot_alpha = if i == active_idx { 1.0 } else { 0.35 };
+            look::round(ui, dot_x, dot_y, dot_r * 2, dot_r * 2, dot_r, COLOR_INK, dot_alpha);
         }
+        ui.text(
+            src_box_x + dots_w + ui.px(6),
+            src_y + (src_h - src_font) / 2 - ui.px(1),
+            src_name,
+            src_font,
+            COLOR_INK,
+        );
 
         // Category Tabs
         let mut tab_x = src_box_x + src_box_w + ui.px(16);
@@ -1195,7 +1303,7 @@ impl App {
             let tw = ui.measure(tab.label(), tab_font) + ui.px(16);
 
             if is_sel {
-                let pill_color = if self.source == StoreSource::ApkPure { COLOR_GREEN } else { COLOR_ACCENT };
+                let pill_color = self.source.color();
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), pill_color, 1.0);
                 ui.text_center(tab_x + tw / 2, tab_y + (tab_h - tab_font) / 2 - ui.px(1), tab.label(), tab_font, COLOR_INK);
             } else {
@@ -1878,11 +1986,7 @@ impl App {
     }
 
     fn draw_footer(&self, ui: &mut Ui) {
-        let toggle_label = if self.source == StoreSource::ApkVision {
-            "APKPure"
-        } else {
-            "APKVision"
-        };
+        let toggle_label = self.source.next().name();
 
         let hints = match self.tab {
             CategoryTab::Downloaded => {
@@ -1906,7 +2010,7 @@ impl App {
         };
 
         let p_str = format!("{} mục (Trang {}) • {}", self.items.len(), self.page, self.source.name());
-        let right_color = if self.source == StoreSource::ApkPure { COLOR_GREEN } else { COLOR_ACCENT };
+        let right_color = self.source.color();
         let right_info = if self.loading_more {
             Some(("Đang tải thêm trang...", COLOR_YELLOW))
         } else if !self.items.is_empty() && self.tab != CategoryTab::Downloaded {
@@ -2834,12 +2938,14 @@ mod tests {
         let mut app = make_test_app();
         assert_eq!(app.source, StoreSource::ApkVision, "Default source must be APKVision");
 
-        // Press SELECT in Catalog mode toggles to APKPure
+        // Press SELECT in Catalog mode cycles APKVision -> APKPure -> APKAward -> APKVision
         let key_select = Key { code: BTN_SELECT, down: true, repeat: false };
         app.handle_key(key_select, 1);
         assert_eq!(app.source, StoreSource::ApkPure, "SELECT must toggle source to APKPure");
 
-        // Press SELECT again toggles back to APKVision
+        app.handle_key(key_select, 1);
+        assert_eq!(app.source, StoreSource::ApkAward, "SELECT must toggle source to APKAward");
+
         app.handle_key(key_select, 1);
         assert_eq!(app.source, StoreSource::ApkVision, "SELECT must toggle source back to APKVision");
     }

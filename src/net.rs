@@ -128,6 +128,8 @@ pub fn query_file_size(url: &str) -> Option<u64> {
     cmd.args(["-A", USER_AGENT]);
     let referer = if url.contains("winudf.com") || url.contains("apkpure") {
         "Referer: https://apkpure.com/"
+    } else if url.contains("apkaward") {
+        "Referer: https://apkaward.com/"
     } else {
         "Referer: https://apkvision.org/"
     };
@@ -178,7 +180,7 @@ pub fn start_download(
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file.apk".to_string());
 
-    let part_path = target_path.with_extension("part");
+    let part_path = PathBuf::from(format!("{}.part", target_path.display()));
 
     // Attempt to get total file size, with fallback
     let queried = query_file_size(url).unwrap_or(0);
@@ -190,6 +192,8 @@ pub fn start_download(
     cmd.args(["-A", USER_AGENT]);
     let referer = if url.contains("winudf.com") || url.contains("apkpure") {
         "Referer: https://apkpure.com/"
+    } else if url.contains("apkaward") {
+        "Referer: https://apkaward.com/"
     } else {
         "Referer: https://apkvision.org/"
     };
@@ -238,16 +242,27 @@ pub fn start_download(
             Ok(Some(status)) => {
                 if status.success() {
                     let final_bytes = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(last_bytes);
-                    let _ = std::fs::rename(&part_path, target_path);
-                    let _ = tx.send(DownloadProgress {
-                        file_name,
-                        downloaded: final_bytes,
-                        total: if total_size == 0 { final_bytes } else { total_size },
-                        speed: 0,
-                        percent: 1.0,
-                        done: true,
-                        error: None,
-                    });
+                    if let Err(e) = std::fs::rename(&part_path, target_path) {
+                        let _ = tx.send(DownloadProgress {
+                            file_name,
+                            downloaded: final_bytes,
+                            total: if total_size == 0 { final_bytes } else { total_size },
+                            speed: 0,
+                            percent: 0.0,
+                            done: false,
+                            error: Some(format!("Không thể lưu file: {}", e)),
+                        });
+                    } else {
+                        let _ = tx.send(DownloadProgress {
+                            file_name,
+                            downloaded: final_bytes,
+                            total: if total_size == 0 { final_bytes } else { total_size },
+                            speed: 0,
+                            percent: 1.0,
+                            done: true,
+                            error: None,
+                        });
+                    }
                 } else {
                     let mut stderr_msg = String::new();
                     if let Some(mut err_pipe) = child.stderr.take() {
