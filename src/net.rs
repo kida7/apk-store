@@ -120,36 +120,46 @@ pub fn fetch_image(url: &str) -> Option<Image> {
     decode_image(&output.stdout)
 }
 
-/// Query Content-Length via HTTP HEAD request
-pub fn query_file_size(url: &str) -> Option<u64> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "-I", "-m", "10", "--connect-timeout", "6", "-L"]);
-    cmd.args(ca_args());
-    cmd.args(["-A", USER_AGENT]);
-    let referer = if url.contains("winudf.com") || url.contains("apkpure") {
+fn referer_for(url: &str) -> &'static str {
+    if url.contains("winudf.com") || url.contains("apkpure") {
         "Referer: https://apkpure.com/"
     } else if url.contains("apkaward") {
         "Referer: https://apkaward.com/"
     } else {
         "Referer: https://apkvision.org/"
-    };
-    cmd.args(["-H", referer]);
+    }
+}
+
+/// Query Content-Length and Accept-Ranges via HTTP HEAD request
+pub fn query_file_head(url: &str) -> (Option<u64>, bool) {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-I", "-m", "10", "--connect-timeout", "6", "-L"]);
+    cmd.args(ca_args());
+    cmd.args(["-A", USER_AGENT, "-H", referer_for(url)]);
     cmd.arg(url);
 
-    let output = cmd.output().ok()?;
-    if !output.status.success() { return None; }
+    let output = match cmd.output() {
+        Ok(o) if o.status.success() => o,
+        _ => return (None, false),
+    };
     let head = String::from_utf8_lossy(&output.stdout);
     let mut last_len = None;
+    let mut accept_ranges = false;
     for line in head.lines() {
-        if line.to_ascii_lowercase().starts_with("content-length:") {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("content-length:") {
             if let Some(val) = line.split(':').nth(1) {
                 if let Ok(num) = val.trim().parse::<u64>() {
                     if num > 0 { last_len = Some(num); }
                 }
             }
+        } else if lower.starts_with("accept-ranges:") {
+            if lower.contains("bytes") {
+                accept_ranges = true;
+            }
         }
     }
-    last_len
+    (last_len, accept_ranges)
 }
 
 #[derive(Debug, Clone)]
@@ -163,11 +173,13 @@ pub struct DownloadProgress {
     pub error: Option<String>,
 }
 
-/// Downloads a file in background to `target_path` with live progress updates sent over `tx`.
+/// Downloads a file in background to `target_path` with `threads` parallel connections
+/// (when server supports HTTP Range) and sends live progress updates over `tx`.
 pub fn start_download(
     url: &str,
     target_path: &Path,
     fallback_bytes: u64,
+    threads: usize,
     tx: Sender<DownloadProgress>,
     stop: Arc<AtomicBool>,
 ) {
@@ -182,22 +194,26 @@ pub fn start_download(
 
     let part_path = PathBuf::from(format!("{}.part", target_path.display()));
 
-    // Attempt to get total file size, with fallback
-    let queried = query_file_size(url).unwrap_or(0);
-    let total_size = if queried > 0 { queried } else { fallback_bytes };
+    // Query total file size and Range support
+    let (queried, supports_ranges) = query_file_head(url);
+    let total_size = queried.unwrap_or(fallback_bytes);
+    let threads = threads.clamp(1, 8);
+
+    // Use multi-connection Range download if supported and file >= 2 MB
+    if threads > 1 && supports_ranges && total_size >= 2 * 1024 * 1024 {
+        if try_parallel_download(url, target_path, &part_path, &file_name, total_size, threads, &tx, &stop) {
+            return;
+        }
+        // If user cancelled, don't fall back to single-stream
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+    }
 
     let mut cmd = Command::new("curl");
     cmd.args(["-fL", "-sS", "--retry", "3", "-C", "-", "-m", "7200", "--connect-timeout", "15"]);
     cmd.args(ca_args());
-    cmd.args(["-A", USER_AGENT]);
-    let referer = if url.contains("winudf.com") || url.contains("apkpure") {
-        "Referer: https://apkpure.com/"
-    } else if url.contains("apkaward") {
-        "Referer: https://apkaward.com/"
-    } else {
-        "Referer: https://apkvision.org/"
-    };
-    cmd.args(["-H", referer]);
+    cmd.args(["-A", USER_AGENT, "-H", referer_for(url)]);
     cmd.arg("-o").arg(&part_path).arg(url);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
@@ -327,5 +343,199 @@ pub fn start_download(
                 break;
             }
         }
+    }
+}
+
+fn try_parallel_download(
+    url: &str,
+    target_path: &Path,
+    part_path: &Path,
+    file_name: &str,
+    total_size: u64,
+    threads: usize,
+    tx: &Sender<DownloadProgress>,
+    stop: &Arc<AtomicBool>,
+) -> bool {
+    let chunk_size = total_size / threads as u64;
+    let mut chunk_paths = Vec::with_capacity(threads);
+    let mut children = Vec::with_capacity(threads);
+
+    let cleanup = |paths: &[PathBuf]| {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+
+    for i in 0..threads {
+        let start = i as u64 * chunk_size;
+        let end = if i + 1 == threads {
+            total_size - 1
+        } else {
+            (i as u64 + 1) * chunk_size - 1
+        };
+        let cp = PathBuf::from(format!("{}.c{}", part_path.display(), i));
+        let _ = std::fs::remove_file(&cp);
+
+        let mut cmd = Command::new("curl");
+        cmd.args(["-fL", "-sS", "--retry", "3", "-m", "7200", "--connect-timeout", "15"]);
+        cmd.args(ca_args());
+        cmd.args(["-A", USER_AGENT, "-H", referer_for(url)]);
+        cmd.args(["-r", &format!("{}-{}", start, end)]);
+        cmd.arg("-o").arg(&cp).arg(url);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+
+        match cmd.spawn() {
+            Ok(child) => {
+                chunk_paths.push(cp);
+                children.push(Some(child));
+            }
+            Err(_) => {
+                for mut ch in children.into_iter().flatten() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                cleanup(&chunk_paths);
+                return false;
+            }
+        }
+    }
+
+    let mut last_bytes: u64 = 0;
+    let mut last_time = Instant::now();
+
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+
+        if stop.load(Ordering::SeqCst) {
+            for mut ch in children.into_iter().flatten() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            cleanup(&chunk_paths);
+            let _ = tx.send(DownloadProgress {
+                file_name: file_name.to_string(),
+                downloaded: last_bytes,
+                total: total_size,
+                speed: 0,
+                percent: 0.0,
+                done: false,
+                error: Some("Đã hủy tải về theo yêu cầu".to_string()),
+            });
+            return true;
+        }
+
+        let mut all_done = true;
+        let mut any_failed = false;
+
+        for slot in &mut children {
+            if let Some(ch) = slot {
+                match ch.try_wait() {
+                    Ok(Some(st)) => {
+                        if !st.success() {
+                            any_failed = true;
+                        }
+                        *slot = None;
+                    }
+                    Ok(None) => {
+                        all_done = false;
+                    }
+                    Err(_) => {
+                        any_failed = true;
+                        *slot = None;
+                    }
+                }
+            }
+        }
+
+        let current_bytes: u64 = chunk_paths
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+
+        let now = Instant::now();
+        let dt = now.duration_since(last_time).as_secs_f64();
+        let speed = if dt > 0.0 && current_bytes >= last_bytes {
+            ((current_bytes - last_bytes) as f64 / dt) as u64
+        } else {
+            0
+        };
+        let percent = (current_bytes as f32 / total_size as f32).min(0.99);
+        last_bytes = current_bytes;
+        last_time = now;
+
+        if any_failed {
+            for mut ch in children.into_iter().flatten() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            cleanup(&chunk_paths);
+            return false;
+        }
+
+        if all_done {
+            // Merge chunks into part_path then rename to target_path
+            use std::io::{Read, Write};
+            let merge_ok = (|| -> std::io::Result<u64> {
+                let mut out = std::fs::File::create(part_path)?;
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut written = 0u64;
+                for cp in &chunk_paths {
+                    let mut f = std::fs::File::open(cp)?;
+                    loop {
+                        let n = f.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.write_all(&buf[..n])?;
+                        written += n as u64;
+                    }
+                }
+                out.flush()?;
+                Ok(written)
+            })();
+
+            cleanup(&chunk_paths);
+
+            match merge_ok {
+                Ok(written) if written == total_size => {
+                    if let Err(e) = std::fs::rename(part_path, target_path) {
+                        let _ = tx.send(DownloadProgress {
+                            file_name: file_name.to_string(),
+                            downloaded: written,
+                            total: total_size,
+                            speed: 0,
+                            percent: 0.0,
+                            done: false,
+                            error: Some(format!("Không thể lưu file: {}", e)),
+                        });
+                    } else {
+                        let _ = tx.send(DownloadProgress {
+                            file_name: file_name.to_string(),
+                            downloaded: written,
+                            total: total_size,
+                            speed: 0,
+                            percent: 1.0,
+                            done: true,
+                            error: None,
+                        });
+                    }
+                    return true;
+                }
+                _ => {
+                    let _ = std::fs::remove_file(part_path);
+                    return false;
+                }
+            }
+        }
+
+        let _ = tx.send(DownloadProgress {
+            file_name: file_name.to_string(),
+            downloaded: current_bytes,
+            total: total_size,
+            speed,
+            percent,
+            done: false,
+            error: None,
+        });
     }
 }
