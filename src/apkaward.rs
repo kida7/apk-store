@@ -31,7 +31,7 @@ pub fn fetch_catalog(category_key: &str, page: usize) -> Result<Vec<AppItem>, St
         "ports" | "emulator" => "/psp",
         "apps" | "tools" => "/tool",
         "top" | "popular" => "/popular",
-        _ => "/new",
+        _ => "/mod",
     };
 
     let url = if page <= 1 {

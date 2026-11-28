@@ -91,14 +91,26 @@ enum CategoryTab {
 
 impl CategoryTab {
     fn label(&self) -> &'static str {
-        match self {
-            CategoryTab::Games => "Trò chơi",
-            CategoryTab::Ports => "Bản Port",
-            CategoryTab::Apps => "Ứng dụng",
-            CategoryTab::Top100 => "Top 100",
-            CategoryTab::Search => "Tìm kiếm",
-            CategoryTab::Downloads => "Đang tải",
-            CategoryTab::Downloaded => "Đã tải",
+        self.label_for(StoreSource::ApkVision)
+    }
+
+    fn label_for(&self, source: StoreSource) -> &'static str {
+        match (source, self) {
+            (_, CategoryTab::Search) => "Tìm kiếm",
+            (_, CategoryTab::Downloads) => "Đang tải",
+            (_, CategoryTab::Downloaded) => "Đã tải",
+            (StoreSource::ApkVision, CategoryTab::Games) => "Trò chơi",
+            (StoreSource::ApkVision, CategoryTab::Ports) => "Bản Port",
+            (StoreSource::ApkVision, CategoryTab::Apps) => "Ứng dụng",
+            (StoreSource::ApkVision, CategoryTab::Top100) => "Top 100",
+            (StoreSource::ApkPure, CategoryTab::Games) => "Trò chơi",
+            (StoreSource::ApkPure, CategoryTab::Ports) => "Giả lập",
+            (StoreSource::ApkPure, CategoryTab::Apps) => "Công cụ",
+            (StoreSource::ApkPure, CategoryTab::Top100) => "Phổ biến",
+            (StoreSource::ApkAward, CategoryTab::Games) => "Mod Games",
+            (StoreSource::ApkAward, CategoryTab::Ports) => "Game PSP",
+            (StoreSource::ApkAward, CategoryTab::Apps) => "Ứng dụng",
+            (StoreSource::ApkAward, CategoryTab::Top100) => "Phổ biến",
         }
     }
 
@@ -663,15 +675,17 @@ impl App {
                     self.loading_more = false;
                     match res {
                         Ok(new_items) => {
-                            if new_items.is_empty() {
+                            let mut added = 0usize;
+                            for it in new_items {
+                                if !self.items.iter().any(|existing| existing.url == it.url) {
+                                    self.items.push(it);
+                                    added += 1;
+                                }
+                            }
+                            if added == 0 {
                                 self.has_more = false;
                             } else {
                                 self.page = next_page;
-                                for it in new_items {
-                                    if !self.items.iter().any(|existing| existing.url == it.url) {
-                                        self.items.push(it);
-                                    }
-                                }
                                 self.toast(&format!("Đã tải trang {} ({} mục)", next_page, self.items.len()));
                             }
                         }
@@ -1517,7 +1531,7 @@ impl App {
                 lbl_owned = format!("Đang tải ({})", active_dl_count);
                 lbl_owned.as_str()
             } else {
-                tab.label()
+                tab.label_for(self.source)
             };
             let tw = ui.measure(lbl, tab_font) + ui.px(12);
 
