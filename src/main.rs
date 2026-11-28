@@ -1944,10 +1944,11 @@ impl App {
         let (shot_w, shot_h) = if num_shots > 0 {
             let label_font = 18;
             let lbl = "ẢNH CHỤP MÀN HÌNH";
-            ui.text(margin_x, shots_y, lbl, label_font, COLOR_TEXT);
+            let cy_lbl = shots_y + ui.px(10);
+            ui.text(margin_x, cy_lbl - ui.px(label_font) * 52 / 100, lbl, label_font, COLOR_TEXT);
             let kx = margin_x + ui.measure(lbl, label_font) + ui.px(12);
-            let kw = look::keycap(ui, kx, shots_y + ui.px(9), "A", 16);
-            ui.text(kx + kw + ui.px(8), shots_y, "Phóng to", label_font, COLOR_DIM);
+            let kw = look::keycap(ui, kx, cy_lbl, "A", 16);
+            ui.text(kx + kw + ui.px(8), cy_lbl - ui.px(label_font) * 52 / 100, "Phóng to", label_font, COLOR_DIM);
             let gap = ui.px(10);
             let max_sw = if ui.is_brick { ui.px(240) } else { ui.px(210) };
             let sw = ((card_w - gap * (num_shots as i32 - 1).max(0)) / num_shots as i32).min(max_sw);
@@ -2053,11 +2054,12 @@ impl App {
 
             // Pill hint in the top-right corner to open full description modal
             let more_cap = "Xem đầy đủ";
-            let more_kw = ui.measure(more_cap, lbl_font) + ui.px(44);
-            let more_x = margin_x + card_w - more_kw - ui.px(12);
-            let more_y = note_y + ui.px(8);
-            look::keycap(ui, more_x, more_y + ui.px(10), "Y", 18);
-            ui.text(more_x + ui.px(32), more_y + ui.px(2), more_cap, lbl_font, COLOR_TEXT);
+            let kw_y = ui.measure("Y", 18).max(ui.px(16)) + ui.px(22);
+            let cap_w = ui.measure(more_cap, lbl_font);
+            let more_x = margin_x + card_w - kw_y - cap_w - ui.px(22);
+            let cy_more = note_y + ui.px(18);
+            let actual_kw = look::keycap(ui, more_x, cy_more, "Y", 18);
+            ui.text(more_x + actual_kw + ui.px(8), cy_more - ui.px(lbl_font) * 52 / 100, more_cap, lbl_font, COLOR_TEXT);
 
             let max_text_w = card_w - ui.px(28);
             let line_h = if ui.is_brick { ui.px(26) } else { ui.px(22) };
@@ -2072,9 +2074,9 @@ impl App {
 
         // Bottom footer bar with pill buttons
         let hints = if focus_shots {
-            vec![("◄ ►", "Chọn ảnh"), ("A", "Phóng to"), ("▼", "Bản tải"), ("Y", "Xem mô tả"), ("B", "Quay lại")]
+            vec![("◄ ►", "Ảnh"), ("A", "Phóng to"), ("▼", "Bản tải"), ("Y", "Mô tả"), ("B", "Quay lại")]
         } else {
-            vec![("▲ ▼", "Chọn bản tải"), ("▲", "Xem ảnh"), ("A", "Tải về"), ("Y", "Xem mô tả"), ("B", "Quay lại")]
+            vec![("▲ ▼", "Chọn"), ("▲", "Ảnh"), ("A", "Tải về"), ("Y", "Mô tả"), ("B", "Quay lại")]
         };
         self.draw_footer_bar(ui, &hints, None);
 
@@ -2174,10 +2176,10 @@ impl App {
         let mut hx = mx + ui.px(32);
         let modal_hints = [("▲ ▼", "Cuộn trang"), ("B / Y / A", "Đóng mô tả")];
         for (k, l) in modal_hints {
-            let kw = look::keycap(ui, hx, cy, k, 18);
+            let kw = look::keycap(ui, hx, cy, k, 20);
             hx += kw + ui.px(8);
-            ui.text(hx, cy - ui.px(20) * 52 / 100, l, 20, COLOR_DIM);
-            hx += ui.measure(l, 20) + ui.px(28);
+            ui.text(hx, cy - ui.px(22) * 52 / 100, l, 22, COLOR_DIM);
+            hx += ui.measure(l, 22) + ui.px(24);
         }
 
         if all_lines.len() > visible_lines {
@@ -2214,9 +2216,9 @@ impl App {
         let r_info = format!("Ảnh {}/{} • Zoom: {}", img_idx + 1, num_shots, zoom_badge);
 
         let hints = if self.view_zoom > 1.05 {
-            vec![("Cần L/D-pad", "Di chuyển"), ("Cần R/X/Y", "Zoom"), ("SELECT", "1.0x"), ("B", "Đóng")]
+            vec![("▲ ▼ ◄ ►", "Di chuyển"), ("X / Y", "Zoom"), ("SELECT", "1.0x"), ("B", "Đóng")]
         } else {
-            vec![("Cần R/X", "Zoom"), ("◄ ►", "Đổi ảnh"), ("B / A", "Đóng")]
+            vec![("X", "Zoom"), ("◄ ►", "Đổi ảnh"), ("B / A", "Đóng")]
         };
         self.draw_footer_bar(ui, &hints, Some((&r_info, COLOR_ACCENT)));
     }
@@ -2426,10 +2428,10 @@ impl App {
         let cy = bar_y + bar_h / 2;
         let mut hx = mx + ui.px(36);
         for (k, lbl) in [("▲ ▼", "Chọn mục"), ("◄ ►", "Thay đổi"), ("A / B", "Lưu & Đóng")] {
-            let kw = look::keycap(ui, hx, cy, k, 18);
+            let kw = look::keycap(ui, hx, cy, k, 20);
             hx += kw + ui.px(8);
-            ui.text(hx, cy - ui.px(20) * 52 / 100, lbl, 20, COLOR_DIM);
-            hx += ui.measure(lbl, 20) + ui.px(24);
+            ui.text(hx, cy - ui.px(22) * 52 / 100, lbl, 22, COLOR_DIM);
+            hx += ui.measure(lbl, 22) + ui.px(22);
         }
     }
 

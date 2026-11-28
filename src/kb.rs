@@ -271,9 +271,29 @@ impl VirtualKeyboard {
             }
         }
 
-        // Footer Hints
-        let hints_y = h - ui.px(65);
-        ui.text(ui.px(70), hints_y, "[D-pad] Di chuyển   [A] Chọn   [B] Xóa   [X] Dấu cách   [Y] Viết hoa   [START] Tìm kiếm   [MENU] Đóng", 18, KEY_DIM);
+        // Footer Hints with unified keycap pills
+        let cy = h - ui.px(52);
+        let hints = [
+            ("▲ ▼ ◄ ►", "Di chuyển"),
+            ("A", "Chọn"),
+            ("B", "Xóa"),
+            ("X", "Cách"),
+            ("Y", "Hoa"),
+            ("START", "Tìm"),
+            ("MENU", "Đóng"),
+        ];
+        let max_x = w - ui.px(60);
+        let mut hx = ui.px(70);
+        for (k, lbl) in hints {
+            let kw = look::keycap(ui, hx, cy, k, 18);
+            let lw = ui.measure(lbl, 19);
+            if hx + kw + lw + ui.px(10) > max_x {
+                break;
+            }
+            hx += kw + ui.px(8);
+            ui.text(hx, cy - ui.px(19) * 52 / 100, lbl, 19, KEY_DIM);
+            hx += lw + ui.px(18);
+        }
     }
 }
 
