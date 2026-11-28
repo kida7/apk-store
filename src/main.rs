@@ -6,6 +6,7 @@
 mod apkaward;
 mod apkpure;
 mod crawler;
+mod dl_manager;
 mod kb;
 mod kit;
 mod look;
@@ -84,6 +85,7 @@ enum CategoryTab {
     Apps,
     Top100,
     Search,
+    Downloads,
     Downloaded,
 }
 
@@ -95,7 +97,8 @@ impl CategoryTab {
             CategoryTab::Apps => "Ứng dụng",
             CategoryTab::Top100 => "Top 100",
             CategoryTab::Search => "Tìm kiếm",
-            CategoryTab::Downloaded => "Đã tải về",
+            CategoryTab::Downloads => "Đang tải",
+            CategoryTab::Downloaded => "Đã tải",
         }
     }
 
@@ -117,8 +120,7 @@ impl CategoryTab {
                 if page <= 1 { Some("https://apkvision.org/top-100-games/".into()) }
                 else { Some(format!("https://apkvision.org/top-100-games/page/{}/", page)) }
             }
-            CategoryTab::Search => None,
-            CategoryTab::Downloaded => None,
+            CategoryTab::Search | CategoryTab::Downloads | CategoryTab::Downloaded => None,
         }
     }
 }
@@ -129,6 +131,7 @@ const TABS: &[CategoryTab] = &[
     CategoryTab::Apps,
     CategoryTab::Top100,
     CategoryTab::Search,
+    CategoryTab::Downloads,
     CategoryTab::Downloaded,
 ];
 
@@ -168,41 +171,14 @@ enum ScreenMode {
         stop_signal: Arc<AtomicBool>,
     },
     Keyboard,
-    Settings,
+    Settings {
+        sel_row: usize,
+    },
     Message {
         title: String,
         message: String,
         is_error: bool,
     },
-}
-
-const THREAD_CHOICES: &[usize] = &[1, 2, 4, 6, 8];
-
-fn settings_file_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("settings.conf")))
-        .unwrap_or_else(|| PathBuf::from("/tmp/apkvision-store-settings.conf"))
-}
-
-fn load_download_threads() -> usize {
-    if let Ok(s) = std::fs::read_to_string(settings_file_path()) {
-        for line in s.lines() {
-            if let Some(val) = line.strip_prefix("download_threads=") {
-                if let Ok(n) = val.trim().parse::<usize>() {
-                    return n.clamp(1, 8);
-                }
-            }
-        }
-    }
-    4
-}
-
-fn save_download_threads(n: usize) {
-    let content = format!("download_threads={}\n", n.clamp(1, 8));
-    if std::fs::write(settings_file_path(), &content).is_err() {
-        let _ = std::fs::write("/tmp/apkvision-store-settings.conf", content);
-    }
 }
 
 enum WorkerMsg {
@@ -245,12 +221,17 @@ struct App {
     view_zoom: f32,
     view_pan_x: f32,
     view_pan_y: f32,
-    download_threads: usize,
+    settings: dl_manager::StoreSettings,
+    dl_snapshot: dl_manager::DaemonSnapshot,
+    sel_dl_idx: usize,
+    dl_scroll_offset: usize,
+    last_dl_poll: Instant,
 }
 
 impl App {
     fn new(inbox: PathBuf, tx: std::sync::mpsc::Sender<WorkerMsg>, rx: Receiver<WorkerMsg>) -> Self {
         let _ = std::fs::create_dir_all(&inbox);
+        let dl_snapshot = dl_manager::read_snapshot();
         Self {
             inbox,
             source: StoreSource::ApkVision,
@@ -281,7 +262,11 @@ impl App {
             view_zoom: 1.0,
             view_pan_x: 0.0,
             view_pan_y: 0.0,
-            download_threads: load_download_threads(),
+            settings: dl_manager::load_settings(),
+            dl_snapshot,
+            sel_dl_idx: 0,
+            dl_scroll_offset: 0,
+            last_dl_poll: Instant::now(),
         }
     }
 
@@ -298,8 +283,8 @@ impl App {
     }
 
     fn toggle_source(&mut self) {
-        if self.tab == CategoryTab::Downloaded {
-            self.toast("Đang ở mục 'Đã tải về'. Chuyển tab để đổi nguồn.");
+        if matches!(self.tab, CategoryTab::Downloaded | CategoryTab::Downloads) {
+            self.toast("Chuyển sang tab danh mục để đổi nguồn.");
             return;
         }
         self.source = self.source.next();
@@ -341,6 +326,11 @@ impl App {
     fn load_catalog(&mut self) {
         if self.tab == CategoryTab::Downloaded {
             self.refresh_downloaded();
+            return;
+        }
+        if self.tab == CategoryTab::Downloads {
+            self.dl_snapshot = dl_manager::read_snapshot();
+            self.loading = false;
             return;
         }
         if self.tab == CategoryTab::Search && self.search_query.trim().is_empty() {
@@ -425,7 +415,7 @@ impl App {
         if self.loading || self.loading_more || !self.has_more {
             return;
         }
-        if self.tab == CategoryTab::Downloaded {
+        if matches!(self.tab, CategoryTab::Downloaded | CategoryTab::Downloads) {
             return;
         }
 
@@ -594,7 +584,7 @@ impl App {
             stop_signal,
         };
 
-        let threads = self.download_threads;
+        let threads = self.settings.download_threads;
         std::thread::spawn(move || {
             let (p_tx, p_rx) = channel();
             let p_tx_worker = p_tx.clone();
@@ -612,6 +602,29 @@ impl App {
     }
 
     fn pump(&mut self) {
+        if self.last_dl_poll.elapsed() >= Duration::from_millis(250) {
+            self.last_dl_poll = Instant::now();
+            let prev_done: usize = self
+                .dl_snapshot
+                .tasks
+                .iter()
+                .filter(|t| t.status == dl_manager::TaskStatus::Done)
+                .count();
+            self.dl_snapshot = dl_manager::read_snapshot();
+            let cur_done: usize = self
+                .dl_snapshot
+                .tasks
+                .iter()
+                .filter(|t| t.status == dl_manager::TaskStatus::Done)
+                .count();
+            if cur_done > prev_done && self.tab == CategoryTab::Downloaded {
+                self.refresh_downloaded();
+            }
+            if !self.dl_snapshot.tasks.is_empty() && self.sel_dl_idx >= self.dl_snapshot.tasks.len() {
+                self.sel_dl_idx = self.dl_snapshot.tasks.len() - 1;
+            }
+        }
+
         let mut msgs = Vec::new();
         if let Some(rx) = &self.rx {
             while let Ok(m) = rx.try_recv() {
@@ -855,22 +868,45 @@ impl App {
                 return false;
             }
 
-            ScreenMode::Settings => {
-                let idx = THREAD_CHOICES.iter().position(|&v| v == self.download_threads).unwrap_or(2);
+            ScreenMode::Settings { sel_row } => {
                 match key.code {
+                    KEY_UP | KEY_DOWN => {
+                        *sel_row = 1 - *sel_row;
+                    }
                     KEY_LEFT => {
-                        let next_idx = if idx == 0 { THREAD_CHOICES.len() - 1 } else { idx - 1 };
-                        self.download_threads = THREAD_CHOICES[next_idx];
-                        save_download_threads(self.download_threads);
+                        if *sel_row == 0 {
+                            let choices = dl_manager::CONCURRENT_FILE_CHOICES;
+                            let idx = choices.iter().position(|&v| v == self.settings.max_concurrent_files).unwrap_or(0);
+                            let next = if idx == 0 { choices.len() - 1 } else { idx - 1 };
+                            self.settings.max_concurrent_files = choices[next];
+                        } else {
+                            let choices = dl_manager::THREAD_CHOICES;
+                            let idx = choices.iter().position(|&v| v == self.settings.download_threads).unwrap_or(2);
+                            let next = if idx == 0 { choices.len() - 1 } else { idx - 1 };
+                            self.settings.download_threads = choices[next];
+                        }
+                        dl_manager::save_settings(self.settings);
                     }
                     KEY_RIGHT | BTN_A => {
-                        let next_idx = (idx + 1) % THREAD_CHOICES.len();
-                        self.download_threads = THREAD_CHOICES[next_idx];
-                        save_download_threads(self.download_threads);
+                        if *sel_row == 0 {
+                            let choices = dl_manager::CONCURRENT_FILE_CHOICES;
+                            let idx = choices.iter().position(|&v| v == self.settings.max_concurrent_files).unwrap_or(0);
+                            self.settings.max_concurrent_files = choices[(idx + 1) % choices.len()];
+                        } else {
+                            let choices = dl_manager::THREAD_CHOICES;
+                            let idx = choices.iter().position(|&v| v == self.settings.download_threads).unwrap_or(2);
+                            self.settings.download_threads = choices[(idx + 1) % choices.len()];
+                        }
+                        dl_manager::save_settings(self.settings);
                     }
                     BTN_B | BTN_START | BTN_MENU => {
-                        save_download_threads(self.download_threads);
-                        self.toast(&format!("Đã lưu: {} luồng tải song song", self.download_threads));
+                        dl_manager::save_settings(self.settings);
+                        let mode_lbl = if self.settings.max_concurrent_files <= 1 {
+                            "Hàng đợi".to_string()
+                        } else {
+                            format!("{} file song song", self.settings.max_concurrent_files)
+                        };
+                        self.toast(&format!("Đã lưu: {}, {} luồng/file", mode_lbl, self.settings.download_threads));
                         self.mode = ScreenMode::Catalog;
                     }
                     _ => {}
@@ -891,7 +927,16 @@ impl App {
                     let du = direct_url.clone();
                     let fn_str = file_name.clone();
                     let sb = *size_bytes;
-                    self.start_download(it, du, fn_str, sb);
+                    match dl_manager::enqueue_download(&self.inbox, it, du, fn_str, sb) {
+                        Ok(()) => {
+                            self.dl_snapshot = dl_manager::read_snapshot();
+                            self.toast("Đã thêm vào hàng đợi tải nền (Tab Đang tải)");
+                            self.mode = self.return_mode.take().map(|b| *b).unwrap_or(ScreenMode::Catalog);
+                        }
+                        Err(e) => {
+                            self.toast(&format!("Lỗi thêm tải nền: {}", e));
+                        }
+                    }
                 } else if key.code == BTN_B {
                     self.mode = self.return_mode.take().map(|b| *b).unwrap_or(ScreenMode::Catalog);
                 }
@@ -1067,16 +1112,26 @@ impl App {
                     BTN_R1 => self.switch_tab_next(),
                     BTN_SELECT => self.toggle_source(),
                     BTN_START => {
-                        self.mode = ScreenMode::Settings;
+                        self.mode = ScreenMode::Settings { sel_row: 0 };
                     }
                     BTN_X => {
                         self.kb.reset(&self.search_query);
                         self.mode = ScreenMode::Keyboard;
                     }
-                    BTN_Y => self.load_catalog(),
+                    BTN_Y => {
+                        if self.tab == CategoryTab::Downloads {
+                            dl_manager::clear_finished();
+                            self.dl_snapshot = dl_manager::read_snapshot();
+                            self.toast("Đã dọn các mục đã xong/lỗi");
+                        } else {
+                            self.load_catalog();
+                        }
+                    }
                     _ => {
                         if self.tab == CategoryTab::Downloaded {
                             self.handle_downloaded_nav(key.code, cols);
+                        } else if self.tab == CategoryTab::Downloads {
+                            self.handle_downloads_nav(key.code);
                         } else {
                             self.handle_catalog_nav(key.code, cols);
                         }
@@ -1245,6 +1300,58 @@ impl App {
         }
     }
 
+    fn handle_downloads_nav(&mut self, code: u16) {
+        let n = self.dl_snapshot.tasks.len();
+        if n == 0 {
+            return;
+        }
+        match code {
+            KEY_UP => {
+                if self.sel_dl_idx > 0 {
+                    self.sel_dl_idx -= 1;
+                    if self.sel_dl_idx < self.dl_scroll_offset {
+                        self.dl_scroll_offset = self.sel_dl_idx;
+                    }
+                }
+            }
+            KEY_DOWN => {
+                if self.sel_dl_idx + 1 < n {
+                    self.sel_dl_idx += 1;
+                    let vis = 5usize;
+                    if self.sel_dl_idx >= self.dl_scroll_offset + vis {
+                        self.dl_scroll_offset = self.sel_dl_idx + 1 - vis;
+                    }
+                }
+            }
+            BTN_A => {
+                if let Some(t) = self.dl_snapshot.tasks.get(self.sel_dl_idx) {
+                    match t.status {
+                        dl_manager::TaskStatus::Queued | dl_manager::TaskStatus::Downloading => {
+                            dl_manager::cancel_task(t.id);
+                            self.toast("Đã gửi lệnh hủy tải");
+                        }
+                        dl_manager::TaskStatus::Failed | dl_manager::TaskStatus::Cancelled => {
+                            dl_manager::retry_task(t.id);
+                            self.toast("Đã đưa lại vào hàng đợi tải");
+                        }
+                        dl_manager::TaskStatus::Done => {
+                            self.toast("Đã tải xong vào /mnt/SDCARD/Data/apk");
+                        }
+                    }
+                    self.dl_snapshot = dl_manager::read_snapshot();
+                }
+            }
+            BTN_X => {
+                if let Some(t) = self.dl_snapshot.tasks.get(self.sel_dl_idx) {
+                    dl_manager::remove_task(t.id);
+                    self.dl_snapshot = dl_manager::read_snapshot();
+                    self.toast("Đã xóa khỏi danh sách");
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_downloaded_nav(&mut self, code: u16, cols: usize) {
         let n = self.downloaded_files.len();
         if n == 0 { return; }
@@ -1283,6 +1390,8 @@ impl App {
             self.draw_header(ui);
             if self.tab == CategoryTab::Downloaded {
                 self.draw_downloaded_list(ui);
+            } else if self.tab == CategoryTab::Downloads {
+                self.draw_downloads_manager(ui);
             } else {
                 let icon_sz = if ui.is_brick { 80 } else { 72 };
                 self.prefetch_catalog_icons(ui.cols(), icon_sz);
@@ -1314,9 +1423,9 @@ impl App {
                 let kb_title = format!("TÌM KIẾM TRÊN {}", self.source.name().to_uppercase());
                 self.kb.draw(ui, &kb_title);
             }
-            ScreenMode::Settings => {
+            ScreenMode::Settings { sel_row } => {
                 self.draw_header(ui);
-                self.draw_settings_modal(ui);
+                self.draw_settings_modal(ui, *sel_row);
                 self.draw_footer(ui);
             }
             ScreenMode::Message { title, message, is_error } => {
@@ -1387,24 +1496,38 @@ impl App {
         );
 
         // Category Tabs
-        let mut tab_x = src_box_x + src_box_w + ui.px(16);
-        let tab_font = if ui.is_brick { 22 } else { 20 };
-        let tab_h = if ui.is_brick { ui.px(42) } else { ui.px(38) };
+        let active_dl_count = self
+            .dl_snapshot
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.status, dl_manager::TaskStatus::Queued | dl_manager::TaskStatus::Downloading))
+            .count();
+
+        let mut tab_x = src_box_x + src_box_w + ui.px(12);
+        let tab_font = if ui.is_brick { 18 } else { 19 };
+        let tab_h = if ui.is_brick { ui.px(38) } else { ui.px(36) };
         let tab_y = (header_h - tab_h) / 2;
 
         for tab in TABS {
             let is_sel = *tab == self.tab;
-            let tw = ui.measure(tab.label(), tab_font) + ui.px(16);
+            let lbl_owned;
+            let lbl = if *tab == CategoryTab::Downloads && active_dl_count > 0 {
+                lbl_owned = format!("Đang tải ({})", active_dl_count);
+                lbl_owned.as_str()
+            } else {
+                tab.label()
+            };
+            let tw = ui.measure(lbl, tab_font) + ui.px(12);
 
             if is_sel {
                 let pill_color = self.source.color();
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), pill_color, 1.0);
-                ui.text_center(tab_x + tw / 2, tab_y + (tab_h - tab_font) / 2 - ui.px(1), tab.label(), tab_font, COLOR_INK);
+                ui.text_center(tab_x + tw / 2, tab_y + (tab_h - tab_font) / 2 - ui.px(1), lbl, tab_font, COLOR_INK);
             } else {
                 look::round(ui, tab_x, tab_y, tw, tab_h, ui.px(8), COLOR_RAISED, 0.6);
-                ui.text_center(tab_x + tw / 2, tab_y + (tab_h - tab_font) / 2 - ui.px(1), tab.label(), tab_font, COLOR_DIM);
+                ui.text_center(tab_x + tw / 2, tab_y + (tab_h - tab_font) / 2 - ui.px(1), lbl, tab_font, COLOR_DIM);
             }
-            tab_x += tw + ui.px(6);
+            tab_x += tw + ui.px(4);
         }
 
         // Search query indicator on right
@@ -1552,6 +1675,118 @@ impl App {
         let track_h = bottom_y - top_y;
         let full_visible_rows = self.catalog_visible_rows(ui.cols());
         look::scrollbar(ui, w - ui.px(16), top_y, track_h, start_row, full_visible_rows, total_rows);
+    }
+
+    fn draw_downloads_manager(&self, ui: &mut Ui) {
+        let (w, h) = (ui.w(), ui.h());
+        let top_y = ui.px(80);
+        let bottom_y = h - ui.px(56);
+        let margin_x = ui.px(24);
+        let card_w = w - margin_x * 2;
+
+        // Top summary bar: mode, speed, wake-hold status
+        let bar_h = ui.px(44);
+        look::round(ui, margin_x, top_y, card_w, bar_h, ui.px(8), COLOR_SURFACE, 0.95);
+        look::outline(ui, margin_x, top_y, card_w, bar_h, ui.px(8), ui.px(1), COLOR_RAISED, 0.9);
+
+        let mode_str = if self.settings.max_concurrent_files <= 1 {
+            "Chế độ: Hàng đợi (1 file)".to_string()
+        } else {
+            format!("Chế độ: Song song ({} file)", self.settings.max_concurrent_files)
+        };
+        let total_speed: u64 = self.dl_snapshot.tasks.iter().map(|t| t.speed).sum();
+        let summary_left = format!(
+            "{}  •  {} luồng/file  •  Tổng tốc độ: {}/s",
+            mode_str,
+            self.settings.download_threads,
+            format_bytes(total_speed)
+        );
+        ui.text(margin_x + ui.px(14), top_y + ui.px(11), &clip_text(ui, &summary_left, 18, card_w - ui.px(240)), 18, COLOR_TEXT);
+
+        if self.dl_snapshot.wake_hold_active {
+            let badge = "Giữ chạy khi tắt màn";
+            let bw = ui.measure(badge, 16) + ui.px(18);
+            let bx = margin_x + card_w - bw - ui.px(10);
+            look::round(ui, bx, top_y + ui.px(8), bw, ui.px(28), ui.px(6), COLOR_GREEN, 0.2);
+            look::outline(ui, bx, top_y + ui.px(8), bw, ui.px(28), ui.px(6), ui.px(1), COLOR_GREEN, 0.8);
+            ui.text_center(bx + bw / 2, top_y + ui.px(13), badge, 16, COLOR_GREEN);
+        }
+
+        let list_top = top_y + bar_h + ui.px(10);
+        let tasks = &self.dl_snapshot.tasks;
+        if tasks.is_empty() {
+            ui.text_center(w / 2, (list_top + bottom_y) / 2 - ui.px(20), "Chưa có tác vụ tải xuống nào.", 24, COLOR_DIM);
+            ui.text_center(w / 2, (list_top + bottom_y) / 2 + ui.px(16), "Chọn game ở các tab khác để thêm vào hàng đợi tải nền.", 20, COLOR_DIM);
+            return;
+        }
+
+        let scrollbar_reserve = ui.px(14);
+        let row_w = card_w - scrollbar_reserve;
+        let row_h = ui.px(94);
+        let gap = ui.px(10);
+        let slot_h = row_h + gap;
+        let vis_rows = ((bottom_y - list_top + slot_h - 1) / slot_h) as usize + 1;
+        let start_idx = self.dl_scroll_offset.min(tasks.len().saturating_sub(1));
+        let end_idx = (start_idx + vis_rows).min(tasks.len());
+
+        for (pos, idx) in (start_idx..end_idx).enumerate() {
+            let t = &tasks[idx];
+            let ry = list_top + pos as i32 * slot_h;
+            if ry >= bottom_y {
+                break;
+            }
+            let is_sel = idx == self.sel_dl_idx;
+            let (st_label, st_color) = match t.status {
+                dl_manager::TaskStatus::Downloading => ("Đang tải", COLOR_GREEN),
+                dl_manager::TaskStatus::Queued => ("Chờ tải", COLOR_YELLOW),
+                dl_manager::TaskStatus::Done => ("Hoàn tất", COLOR_ACCENT),
+                dl_manager::TaskStatus::Failed => ("Lỗi", COLOR_RED),
+                dl_manager::TaskStatus::Cancelled => ("Đã hủy", COLOR_DIM),
+            };
+
+            let fill = if is_sel { COLOR_RAISED } else { COLOR_SURFACE };
+            look::round(ui, margin_x, ry, row_w, row_h, ui.px(10), fill, 1.0);
+            if is_sel {
+                look::glow_round(ui, margin_x, ry, row_w, row_h, ui.px(10), st_color, 0.85);
+                look::outline(ui, margin_x, ry, row_w, row_h, ui.px(10), ui.px(2), st_color, 1.0);
+            } else {
+                look::outline(ui, margin_x, ry, row_w, row_h, ui.px(10), ui.px(1), COLOR_RAISED, 0.8);
+            }
+
+            // Status pill on top-right
+            let sw = ui.measure(st_label, 18) + ui.px(20);
+            let sx = margin_x + row_w - sw - ui.px(14);
+            look::round(ui, sx, ry + ui.px(10), sw, ui.px(26), ui.px(6), st_color, 0.2);
+            look::outline(ui, sx, ry + ui.px(10), sw, ui.px(26), ui.px(6), ui.px(1), st_color, 0.85);
+            ui.text_center(sx + sw / 2, ry + ui.px(13), st_label, 18, st_color);
+
+            let title_clipped = clip_text(ui, &t.title, 24, row_w - sw - ui.px(44));
+            ui.text(margin_x + ui.px(16), ry + ui.px(10), &title_clipped, 24, if is_sel { COLOR_TEXT } else { COLOR_DIM });
+
+            // Progress bar
+            let pb_x = margin_x + ui.px(16);
+            let pb_y = ry + ui.px(44);
+            let pb_w = row_w - ui.px(32);
+            let pb_h = ui.px(12);
+            look::round(ui, pb_x, pb_y, pb_w, pb_h, ui.px(4), COLOR_SURFACE, 1.0);
+            let fill_w = ((pb_w as f32) * t.percent.clamp(0.0, 1.0)).round() as i32;
+            if fill_w > 0 {
+                look::round(ui, pb_x, pb_y, fill_w, pb_h, ui.px(4), st_color, 1.0);
+            }
+
+            // Bottom stats line
+            let dl_s = format_bytes(t.downloaded);
+            let tot_s = if t.total > 0 { format_bytes(t.total) } else { "?".into() };
+            let stats_txt = match t.status {
+                dl_manager::TaskStatus::Downloading => format!("{}  •  {} / {} ({:.0}%)  •  {}/s", t.file_name, dl_s, tot_s, t.percent * 100.0, format_bytes(t.speed)),
+                dl_manager::TaskStatus::Failed => format!("{}  •  {}", t.file_name, t.error.as_deref().unwrap_or("Tải thất bại")),
+                _ => format!("{}  •  {} / {}", t.file_name, dl_s, tot_s),
+            };
+            ui.text(margin_x + ui.px(16), ry + ui.px(64), &clip_text(ui, &stats_txt, 18, row_w - ui.px(32)), 18, COLOR_DIM);
+        }
+
+        let full_vis = ((bottom_y - list_top) / slot_h).max(1) as usize;
+        look::scrollbar(ui, w - ui.px(16), list_top, bottom_y - list_top, start_idx, full_vis, tasks.len());
     }
 
     fn draw_downloaded_list(&self, ui: &mut Ui) {
@@ -1978,7 +2213,12 @@ impl App {
         for l in wrap_text(ui, &format!("Tên file: {}", file_name), body_font, inner_w, 2) {
             rows.push((l, COLOR_YELLOW));
         }
-        rows.push((format!("Dung lượng: {}  •  {} luồng tải", size_str, self.download_threads), COLOR_GREEN));
+        let mode_lbl = if self.settings.max_concurrent_files <= 1 {
+            "Hàng đợi".to_string()
+        } else {
+            format!("{} file song song", self.settings.max_concurrent_files)
+        };
+        rows.push((format!("Dung lượng: {}  •  {}, {} luồng/file", size_str, mode_lbl, self.settings.download_threads), COLOR_GREEN));
         for l in wrap_text(ui, &format!("Lưu vào: /mnt/SDCARD/Data/apk/{}", file_name), body_font - 2, inner_w, 2) {
             rows.push((l, COLOR_DIM));
         }
@@ -2075,7 +2315,7 @@ impl App {
         let speed_str = format!("{}/s", format_bytes(p.speed));
 
         let stats_str = if p.total > 0 {
-            format!("{} / {} ({:.0}%)   •   {}   •   {} luồng", dl_str, tot_str, p.percent * 100.0, speed_str, self.download_threads)
+            format!("{} / {} ({:.0}%)   •   {}   •   {} luồng", dl_str, tot_str, p.percent * 100.0, speed_str, self.settings.download_threads)
         } else {
             format!("{} đã tải   •   {}", dl_str, speed_str)
         };
@@ -2095,18 +2335,18 @@ impl App {
         ui.text(hx, cy_hint - ui.px(lbl_font) * 52 / 100, "Hủy tải về", lbl_font, COLOR_DIM);
     }
 
-    fn draw_settings_modal(&self, ui: &mut Ui) {
+    fn draw_settings_modal(&self, ui: &mut Ui, sel_row: usize) {
         let (w, h) = (ui.w(), ui.h());
         ui.shade(85);
 
-        let mw = ui.px(780).min(w - ui.px(40));
+        let mw = ui.px(820).min(w - ui.px(40));
         let title_font = 30;
         let body_font = 22;
         let inner_w = mw - ui.px(72);
 
-        let desc = "Khi máy chủ hỗ trợ HTTP Range và file >= 2 MB, app sẽ chia nhỏ file để tải song song giúp tăng tốc độ tải trên TrimUI.";
-        let desc_lines = wrap_text(ui, desc, 20, inner_w, 4);
-        let mh = ui.px(270) + desc_lines.len() as i32 * ui.px(28);
+        let desc = "Thoát app vẫn tải nền và giữ máy chạy khi tắt màn cho đến khi tải xong hết.";
+        let desc_lines = wrap_text(ui, desc, 20, inner_w, 3);
+        let mh = ui.px(336) + desc_lines.len() as i32 * ui.px(28);
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
 
@@ -2114,24 +2354,38 @@ impl App {
         look::glow_round(ui, mx, my, mw, mh, ui.px(16), COLOR_ACCENT, 0.7);
         look::outline(ui, mx, my, mw, mh, ui.px(16), ui.px(2), COLOR_ACCENT, 1.0);
 
-        ui.text(mx + ui.px(36), my + ui.px(28), "CÀI ĐẶT TẢI XUỐNG", title_font, COLOR_ACCENT);
-        look::line_h(ui, mx + ui.px(28), my + ui.px(72), mw - ui.px(56), COLOR_RAISED);
+        ui.text(mx + ui.px(36), my + ui.px(26), "CÀI ĐẶT TẢI XUỐNG", title_font, COLOR_ACCENT);
+        look::line_h(ui, mx + ui.px(28), my + ui.px(70), mw - ui.px(56), COLOR_RAISED);
 
-        // Thread selector row (highlighted like apk-installer choice row)
         let row_x = mx + ui.px(36);
-        let row_y = my + ui.px(92);
         let row_w = mw - ui.px(72);
-        let row_h = ui.px(56);
-        look::round(ui, row_x, row_y, row_w, row_h, ui.px(10), COLOR_RAISED, 1.0);
-        look::outline(ui, row_x, row_y, row_w, row_h, ui.px(10), ui.px(2), COLOR_GREEN, 1.0);
+        let row_h = ui.px(54);
 
-        ui.text(row_x + ui.px(20), row_y + (row_h - ui.px(body_font)) / 2, "Số luồng tải song song", body_font, COLOR_TEXT);
+        // Row 0: Concurrent files vs Queue
+        let r0_y = my + ui.px(88);
+        let r0_sel = sel_row == 0;
+        look::round(ui, row_x, r0_y, row_w, row_h, ui.px(10), if r0_sel { COLOR_RAISED } else { COLOR_SURFACE }, 1.0);
+        look::outline(ui, row_x, r0_y, row_w, row_h, ui.px(10), ui.px(if r0_sel { 2 } else { 1 }), if r0_sel { COLOR_GREEN } else { COLOR_RAISED }, 1.0);
+        ui.text(row_x + ui.px(20), r0_y + (row_h - ui.px(body_font)) / 2, "Chế độ tải nhiều file", body_font, COLOR_TEXT);
+        let mode_val = if self.settings.max_concurrent_files <= 1 {
+            "◄  Theo hàng đợi (1)  ►".to_string()
+        } else {
+            format!("◄  Song song {} file  ►", self.settings.max_concurrent_files)
+        };
+        let mvw = ui.measure(&mode_val, body_font);
+        ui.text(row_x + row_w - mvw - ui.px(20), r0_y + (row_h - ui.px(body_font)) / 2, &mode_val, body_font, if r0_sel { COLOR_GREEN } else { COLOR_DIM });
 
-        let val_str = format!("◄   {} luồng   ►", self.download_threads);
-        let vw = ui.measure(&val_str, body_font);
-        ui.text(row_x + row_w - vw - ui.px(20), row_y + (row_h - ui.px(body_font)) / 2, &val_str, body_font, COLOR_GREEN);
+        // Row 1: Threads per file
+        let r1_y = r0_y + row_h + ui.px(12);
+        let r1_sel = sel_row == 1;
+        look::round(ui, row_x, r1_y, row_w, row_h, ui.px(10), if r1_sel { COLOR_RAISED } else { COLOR_SURFACE }, 1.0);
+        look::outline(ui, row_x, r1_y, row_w, row_h, ui.px(10), ui.px(if r1_sel { 2 } else { 1 }), if r1_sel { COLOR_GREEN } else { COLOR_RAISED }, 1.0);
+        ui.text(row_x + ui.px(20), r1_y + (row_h - ui.px(body_font)) / 2, "Số luồng tăng tốc mỗi file", body_font, COLOR_TEXT);
+        let thr_val = format!("◄  {} luồng  ►", self.settings.download_threads);
+        let tvw = ui.measure(&thr_val, body_font);
+        ui.text(row_x + row_w - tvw - ui.px(20), r1_y + (row_h - ui.px(body_font)) / 2, &thr_val, body_font, if r1_sel { COLOR_GREEN } else { COLOR_DIM });
 
-        let mut ly = row_y + row_h + ui.px(20);
+        let mut ly = r1_y + row_h + ui.px(18);
         for l in desc_lines {
             ui.text(mx + ui.px(36), ly, &l, 20, COLOR_DIM);
             ly += ui.px(28);
@@ -2143,11 +2397,11 @@ impl App {
         look::line_h(ui, mx, bar_y, mw, COLOR_RAISED);
         let cy = bar_y + bar_h / 2;
         let mut hx = mx + ui.px(36);
-        for (k, lbl) in [("◄ ►", "Thay đổi"), ("A / B", "Lưu & Đóng")] {
+        for (k, lbl) in [("▲ ▼", "Chọn mục"), ("◄ ►", "Thay đổi"), ("A / B", "Lưu & Đóng")] {
             let kw = look::keycap(ui, hx, cy, k, 18);
             hx += kw + ui.px(8);
             ui.text(hx, cy - ui.px(20) * 52 / 100, lbl, 20, COLOR_DIM);
-            hx += ui.measure(lbl, 20) + ui.px(26);
+            hx += ui.measure(lbl, 20) + ui.px(24);
         }
     }
 
@@ -2236,6 +2490,15 @@ impl App {
         let toggle_label = self.source.next().name();
 
         let hints = match self.tab {
+            CategoryTab::Downloads => {
+                vec![
+                    ("A", "Hủy/Thử lại"),
+                    ("X", "Xóa"),
+                    ("Y", "Dọn xong"),
+                    ("START", "Cài đặt"),
+                    ("B", "Thoát"),
+                ]
+            }
             CategoryTab::Downloaded => {
                 vec![
                     ("A", "Chi tiết"),
@@ -2260,7 +2523,7 @@ impl App {
         let right_color = self.source.color();
         let right_info = if self.loading_more {
             Some(("Đang tải thêm trang...", COLOR_YELLOW))
-        } else if !self.items.is_empty() && self.tab != CategoryTab::Downloaded {
+        } else if !self.items.is_empty() && !matches!(self.tab, CategoryTab::Downloaded | CategoryTab::Downloads) {
             Some((p_str.as_str(), right_color))
         } else {
             None
@@ -2345,6 +2608,10 @@ fn write_ppm(screen: &Screen, path: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--daemon") {
+        dl_manager::run_daemon();
+        return;
+    }
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
 
     let preview_out = value("--preview");
@@ -3285,11 +3552,19 @@ mod tests {
         // START opens Settings
         let quit = app.handle_key(Key { code: BTN_START, down: true, repeat: false }, 2);
         assert!(!quit);
-        assert!(matches!(app.mode, ScreenMode::Settings));
+        assert!(matches!(app.mode, ScreenMode::Settings { sel_row: 0 }));
 
-        let initial_threads = app.download_threads;
+        // Row 0: max_concurrent_files (Queue vs Parallel)
+        let initial_files = app.settings.max_concurrent_files;
         app.handle_key(Key { code: KEY_RIGHT, down: true, repeat: false }, 2);
-        assert_ne!(app.download_threads, initial_threads);
+        assert_ne!(app.settings.max_concurrent_files, initial_files);
+
+        // Move to Row 1: download_threads
+        app.handle_key(Key { code: KEY_DOWN, down: true, repeat: false }, 2);
+        assert!(matches!(app.mode, ScreenMode::Settings { sel_row: 1 }));
+        let initial_threads = app.settings.download_threads;
+        app.handle_key(Key { code: KEY_RIGHT, down: true, repeat: false }, 2);
+        assert_ne!(app.settings.download_threads, initial_threads);
 
         // B from Settings returns to Catalog (does not quit app)
         let quit = app.handle_key(Key { code: BTN_B, down: true, repeat: false }, 2);
