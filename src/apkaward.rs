@@ -4,8 +4,8 @@
 #![allow(dead_code)]
 
 use crate::crawler::{
-    decode_html_entities, extract_attr, extract_between, parse_size_str, parse_size_to_bytes,
-    AppDetail, AppItem, DownloadOption,
+    decode_html_entities, extract_attr, extract_between, html_to_paragraphs, parse_size_str,
+    parse_size_to_bytes, AppDetail, AppItem, DownloadOption,
 };
 use crate::net;
 use std::collections::HashSet;
@@ -362,26 +362,37 @@ pub fn parse_detail(html: &str) -> Result<AppDetail, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Metadata list (Category, Developer, etc.)
+    // Metadata list (Updated, Processor, Android, Version, Category, Developer, etc.)
     let mut category = "Android".to_string();
     let mut developer = "APKAward".to_string();
+    let mut specs: Vec<(String, String)> = Vec::new();
     let after_sac = html.find("</article>").map(|i| &html[i..]).unwrap_or(html);
     if let Some(meta_ul) = extract_between(after_sac, "<ul", "</ul>") {
         let mut p = 0;
         while let Some(li) = extract_between(&meta_ul[p..], "<li", "</li>") {
             let start = meta_ul[p..].find("<li").unwrap_or(0) + 3;
             p += start + li.len();
-            let clean = decode_html_entities(li);
-            if let Some(rest) = clean.strip_prefix("Category").or_else(|| clean.find("Category").map(|i| &clean[i + 8..])) {
-                let v = rest.trim_matches(|c: char| c == ':' || c.is_whitespace());
-                if !v.is_empty() {
-                    category = v.to_string();
+            if let (Some(k_raw), Some(v_raw)) = (
+                extract_between(li, "<strong>", "</strong>"),
+                extract_between(li, "<span>", "</span>"),
+            ) {
+                let k = decode_html_entities(k_raw).trim().to_string();
+                let v = decode_html_entities(v_raw)
+                    .split_whitespace()
+                    .collect::<Vec<&str>>()
+                    .join(" ")
+                    .trim_end_matches(',')
+                    .trim()
+                    .to_string();
+                if k.is_empty() || v.is_empty() || k.eq_ignore_ascii_case("Report") {
+                    continue;
                 }
-            } else if let Some(rest) = clean.strip_prefix("Developer").or_else(|| clean.find("Developer").map(|i| &clean[i + 9..])) {
-                let v = rest.trim_matches(|c: char| c == ':' || c.is_whitespace());
-                if !v.is_empty() {
-                    developer = v.to_string();
+                if k.eq_ignore_ascii_case("Category") {
+                    category = v.clone();
+                } else if k.eq_ignore_ascii_case("Developer") {
+                    developer = v.clone();
                 }
+                specs.push((k, v));
             }
         }
     }
@@ -402,25 +413,17 @@ pub fn parse_detail(html: &str) -> Result<AppDetail, String> {
         }
     }
 
-    // Description inside <div class="flashBox">...</div>
+    // Description inside <div class="flashBox">...</div> (stop before download buttons)
     let mut description = String::new();
-    if let Some(flash) = extract_between(html, "<div class=\"flashBox\">", "<div id=\"DAPK\"") {
+    if let Some(flash) = extract_between(html, "<div class=\"flashBox\">", "<div class=\"btnmobieapk\"")
+        .or_else(|| extract_between(html, "<div class=\"flashBox\">", "<div id=\"DAPK\""))
+    {
         let body = if let Some(after_shots) = flash.find("class=\"image-x\"").and_then(|i| flash[i..].find("</div>").map(|e| &flash[i + e + 6..])) {
             after_shots
         } else {
             flash
         };
-        let mut paras = Vec::new();
-        let mut p = 0;
-        while let Some(para) = extract_between(&body[p..], "<p>", "</p>") {
-            let start = body[p..].find("<p>").unwrap_or(0) + 3;
-            p += start + para.len();
-            let clean = decode_html_entities(para).trim().to_string();
-            if !clean.is_empty() {
-                paras.push(clean);
-            }
-        }
-        description = paras.join("\n\n");
+        description = html_to_paragraphs(body);
     }
 
     // Download options inside <div id="DAPK" ...>
@@ -497,6 +500,7 @@ pub fn parse_detail(html: &str) -> Result<AppDetail, String> {
         version,
         developer,
         category,
+        specs,
         description,
         note: None,
         icon_url,

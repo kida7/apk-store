@@ -30,11 +30,40 @@ pub struct AppDetail {
     pub version: String,
     pub developer: String,
     pub category: String,
+    pub specs: Vec<(String, String)>,
     pub description: String,
     pub note: Option<String>,
     pub icon_url: Option<String>,
     pub screenshots: Vec<String>,
     pub options: Vec<DownloadOption>,
+}
+
+/// Convert HTML description fragment into clean multi-paragraph plain text
+pub fn html_to_paragraphs(html: &str) -> String {
+    let mut s = html.to_string();
+    for pat in ["<br>", "<br/>", "<br />", "</p>", "</div>", "</h2>", "</h3>", "</h4>"] {
+        s = s.replace(pat, "\n");
+    }
+    for pat in ["<li>", "<li "] {
+        s = s.replace(pat, "\n• <");
+    }
+    s = s.replace("</li>", "\n");
+    let decoded = decode_html_entities(&s);
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in decoded.lines() {
+        let cleaned = raw_line.split_whitespace().collect::<Vec<&str>>().join(" ");
+        if cleaned.is_empty() {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(cleaned);
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -357,12 +386,36 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         cursor = pos + end.max(1);
     }
 
-    // 6. Game Description
+    // 6. Game Description & Specs table
     let mut description = String::new();
     if let Some(pos) = html.find("id=\"apk-post-description\"") {
         if let Some(desc_block) = extract_between(&html[pos..], ">", "</div>") {
-            let clean = decode_html_entities(desc_block);
-            description = clean.split_whitespace().collect::<Vec<&str>>().join(" ");
+            description = html_to_paragraphs(desc_block);
+        }
+    }
+
+    let mut specs: Vec<(String, String)> = Vec::new();
+    let mut t_pos = 0;
+    while let Some(rel) = html[t_pos..].find("<tr") {
+        let start = t_pos + rel;
+        let end = match html[start..].find("</tr>") {
+            Some(e) => start + e + 5,
+            None => break,
+        };
+        let row = &html[start..end];
+        t_pos = end;
+
+        if let (Some(th), Some(td)) = (extract_between(row, "<th", "</th>"), extract_between(row, "<td", "</td>")) {
+            let th_body = th.find('>').map(|i| &th[i + 1..]).unwrap_or(th);
+            let td_body = td.find('>').map(|i| &td[i + 1..]).unwrap_or(td);
+            let k = decode_html_entities(th_body).trim().to_string();
+            let v = decode_html_entities(td_body).split_whitespace().collect::<Vec<&str>>().join(" ");
+            if !k.is_empty() && !v.is_empty() && k.len() <= 32 && v.len() <= 80 && !specs.iter().any(|(ek, _)| ek == &k) {
+                if k.eq_ignore_ascii_case("Developer") && developer == "APKVision" {
+                    developer = v.clone();
+                }
+                specs.push((k, v));
+            }
         }
     }
 
@@ -483,6 +536,7 @@ pub fn parse_detail(html: &str, current_url: &str) -> AppDetail {
         version,
         developer,
         category,
+        specs,
         description,
         note: general_note,
         icon_url,

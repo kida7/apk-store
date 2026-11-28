@@ -1655,7 +1655,14 @@ impl App {
             .unwrap_or("APKVision");
         let edition_str = if item.edition.is_empty() { "Bản đầy đủ" } else { item.edition.as_str() };
         let ver_str = if item.version.is_empty() { "Mới nhất" } else { item.version.as_str() };
-        let sub = format!("{}  •  {}  •  {}", edition_str, ver_str, dev_str);
+        let mut sub = format!("{}  •  {}  •  {}", edition_str, ver_str, dev_str);
+        if let Some(d) = detail {
+            for (k, v) in &d.specs {
+                if k.eq_ignore_ascii_case("Processor") || k.eq_ignore_ascii_case("Android") || k.eq_ignore_ascii_case("OS Version") {
+                    sub.push_str(&format!("  •  {}: {}", k, v));
+                }
+            }
+        }
         ui.text(info_x, top_y + ui.px(50), &clip_text(ui, &sub, sub_font, card_w - icon_sz - ui.px(48)), sub_font, COLOR_DIM);
 
         if loading {
@@ -1840,8 +1847,19 @@ impl App {
 
         look::line_h(ui, mx + ui.px(24), my + ui.px(96), mw - ui.px(48), COLOR_RAISED);
 
-        // Content: combine installation guide and full description
+        // Content: structured specs + installation guide + full description
         let mut full_text = String::new();
+        full_text.push_str("[THÔNG TIN CHI TIẾT]\n");
+        full_text.push_str(&format!("Phiên bản: {}\n", ver_str));
+        full_text.push_str(&format!("Phát triển: {}\n", dev_str));
+        if !d.category.is_empty() && !d.specs.iter().any(|(k, _)| k.eq_ignore_ascii_case("Category")) {
+            full_text.push_str(&format!("Thể loại: {}\n", d.category));
+        }
+        for (k, v) in &d.specs {
+            full_text.push_str(&format!("{}: {}\n", k, v));
+        }
+        full_text.push('\n');
+
         if let Some(n) = &d.note {
             if !n.is_empty() {
                 full_text.push_str("[HƯỚNG DẪN CÀI ĐẶT & GHI CHÚ]\n");
@@ -1852,15 +1870,14 @@ impl App {
         if !d.description.is_empty() {
             full_text.push_str("[MÔ TẢ CHI TIẾT TRÒ CHƠI]\n");
             full_text.push_str(&d.description);
-        }
-        if full_text.is_empty() {
+        } else {
             full_text.push_str("Không có thông tin mô tả chi tiết cho trò chơi này.");
         }
 
-        let body_font = if ui.is_brick { 22 } else { 19 };
-        let line_h = if ui.is_brick { ui.px(28) } else { ui.px(24) };
+        let body_font = if ui.is_brick { 22 } else { 20 };
+        let line_h = if ui.is_brick { ui.px(28) } else { ui.px(25) };
         let inner_w = mw - ui.px(76);
-        let all_lines = wrap_text(ui, &full_text, body_font, inner_w, 300);
+        let all_lines = wrap_text(ui, &full_text, body_font, inner_w, 1000);
 
         let content_y = my + ui.px(108);
         let bottom_bar_h = ui.px(54);
@@ -2430,6 +2447,7 @@ fn main() {
             version: "v3.7".into(),
             developer: "High Moon Studios".into(),
             category: "Android Port".into(),
+            specs: vec![],
             description: "Darkwatch is a supernatural first-person shooter combining the Wild West with gothic horror and vampires.".into(),
             note: Some("Installation Guide: 1. Download & install Darkwatch APK. 2. Extract Data archive to get .iso (~7.83 GB). 3. Tap IMPORTAR JOGO in launcher.".into()),
             icon_url: None,
@@ -2537,6 +2555,7 @@ fn main() {
             version: "v3.7".into(),
             developer: "High Moon Studios".into(),
             category: "Android Port".into(),
+            specs: vec![],
             description: "Darkwatch is a supernatural first-person shooter combining the Wild West with gothic horror.".into(),
             note: Some("Installation Guide: 1. Download Darkwatch APK. 2. Extract Data ISO (~7.83 GB). 3. Import in-app to play.".into()),
             icon_url: Some("darkwatch_icon".into()),
@@ -2936,6 +2955,7 @@ mod tests {
                 version: "v3.7".into(),
                 developer: "High Moon".into(),
                 category: "Port".into(),
+                specs: vec![],
                 description: "Test".into(),
                 note: None,
                 icon_url: None,
@@ -3055,6 +3075,7 @@ mod tests {
                 version: "v3.7".into(),
                 developer: "High Moon".into(),
                 category: "Port".into(),
+                specs: vec![],
                 description: "Long game description\nParagraph 2\nParagraph 3".into(),
                 note: Some("Install guide".into()),
                 icon_url: None,
@@ -3234,6 +3255,7 @@ mod tests {
                 version: "1.6".into(),
                 developer: "ConcernedApe".into(),
                 category: "RPG".into(),
+                specs: vec![],
                 description: "Farm RPG".into(),
                 note: None,
                 icon_url: None,

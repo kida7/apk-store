@@ -2,7 +2,7 @@
 //! Provides catalog search, app details, screenshots, and direct download links.
 #![allow(dead_code, unused_imports, unused_variables)]
 
-use crate::crawler::{format_bytes, AppDetail, AppItem, DownloadOption};
+use crate::crawler::{format_bytes, html_to_paragraphs, AppDetail, AppItem, DownloadOption};
 use crate::net;
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -269,10 +269,26 @@ pub fn fetch_detail(pkg_name: &str) -> Result<AppDetail, String> {
     let developer = d["developer"].as_str().unwrap_or("APKPure").to_string();
     let category = d["category_name"].as_str().unwrap_or("Android").to_string();
 
-    let desc = d["description"].as_str()
+    let desc_raw = d["description"].as_str()
         .or_else(|| d["description_short"].as_str())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let desc = html_to_paragraphs(desc_raw);
+
+    let mut specs: Vec<(String, String)> = Vec::new();
+    if let Some(nc) = d["native_code"].as_array() {
+        let abis: Vec<String> = nc.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
+        if !abis.is_empty() {
+            specs.push(("Processor".to_string(), abis.join(", ")));
+        }
+    }
+    if let Some(sdk) = d["sdk_version"].as_str().filter(|s| !s.trim().is_empty()) {
+        specs.push(("Android".to_string(), format!("API {}+", sdk.trim())));
+    }
+    if let Some(ud) = d["update_date"].as_str().filter(|s| s.len() >= 10) {
+        specs.push(("Updated".to_string(), ud[..10].to_string()));
+    }
+    specs.push(("Category".to_string(), category.clone()));
+    specs.push(("Package".to_string(), pkg.to_string()));
 
     let note = d["whatsnew"].as_str().map(|s| s.trim().to_string());
 
@@ -332,6 +348,7 @@ pub fn fetch_detail(pkg_name: &str) -> Result<AppDetail, String> {
         version,
         developer,
         category,
+        specs,
         description: desc,
         note,
         icon_url,
