@@ -226,6 +226,7 @@ struct App {
     sel_dl_idx: usize,
     dl_scroll_offset: usize,
     last_dl_poll: Instant,
+    t0: Instant,
 }
 
 impl App {
@@ -267,6 +268,7 @@ impl App {
             sel_dl_idx: 0,
             dl_scroll_offset: 0,
             last_dl_poll: Instant::now(),
+            t0: Instant::now(),
         }
     }
 
@@ -1546,8 +1548,13 @@ impl App {
         let bottom_y = h - ui.px(56);
 
         if self.loading {
-            let load_txt = format!("Đang tải dữ liệu từ {}...", self.source.name());
-            ui.text_center(w / 2, h / 2 - ui.px(20), &load_txt, 24, COLOR_TEXT);
+            self.draw_loading_indicator(
+                ui,
+                w / 2,
+                (top_y + bottom_y) / 2,
+                &format!("Đang tải dữ liệu từ {}", self.source.name()),
+                self.source.color(),
+            );
             return;
         }
 
@@ -1901,8 +1908,13 @@ impl App {
         ui.text(info_x, top_y + ui.px(50), &clip_text(ui, &sub, sub_font, card_w - icon_sz - ui.px(48)), sub_font, COLOR_DIM);
 
         if loading {
-            let load_txt = format!("Đang tải chi tiết & hình ảnh từ {}...", self.source.name());
-            ui.text_center(w / 2, top_y + ui.px(220), &load_txt, 24, COLOR_TEXT);
+            self.draw_loading_indicator(
+                ui,
+                w / 2,
+                top_y + ui.px(220),
+                &format!("Đang tải chi tiết & hình ảnh từ {}", self.source.name()),
+                self.source.color(),
+            );
             return;
         }
 
@@ -1938,7 +1950,9 @@ impl App {
                 if let Some(cached_shot) = self.images.get(&thumb_key).or_else(|| self.images.get(su)) {
                     ui.image(sx, sy, cached_shot);
                 } else {
-                    ui.text_center(sx + sw / 2, sy + sh / 2 - ui.px(8), "Đang tải...", 16, COLOR_DIM);
+                    let phase = (self.t0.elapsed().as_millis() / 33) as usize;
+                    let dots = ".".repeat((phase / 12) % 4);
+                    ui.text_center(sx + sw / 2, sy + sh / 2 - ui.px(10), &format!("Đang tải{}", dots), 16, COLOR_DIM);
                 }
 
                 if is_sel_shot {
@@ -2173,7 +2187,7 @@ impl App {
                 // Stretch to fit screen while strictly keeping aspect ratio, with analog zoom & pan
                 ui.draw_image_fitted(cached_shot, 0, 0, w, view_h, self.view_zoom, self.view_pan_x, self.view_pan_y);
             } else {
-                ui.text_center(w / 2, view_h / 2 - ui.px(20), "Đang tải ảnh chụp màn hình...", 24, COLOR_TEXT);
+                self.draw_loading_indicator(ui, w / 2, view_h / 2, "Đang tải ảnh chụp màn hình", COLOR_ACCENT);
             }
         }
 
@@ -2521,8 +2535,10 @@ impl App {
 
         let p_str = format!("{} mục (Tr.{}) • {}", self.items.len(), self.page, self.source.name());
         let right_color = self.source.color();
+        let phase = (self.t0.elapsed().as_millis() / 33) as usize;
+        let more_str = format!("Đang tải thêm trang{}", ".".repeat((phase / 12) % 4));
         let right_info = if self.loading_more {
-            Some(("Đang tải thêm trang...", COLOR_YELLOW))
+            Some((more_str.as_str(), COLOR_YELLOW))
         } else if !self.items.is_empty() && !matches!(self.tab, CategoryTab::Downloaded | CategoryTab::Downloads) {
             Some((p_str.as_str(), right_color))
         } else {
@@ -2530,6 +2546,36 @@ impl App {
         };
 
         self.draw_footer_bar(ui, &hints, right_info);
+    }
+
+    fn draw_loading_indicator(&self, ui: &mut Ui, cx: i32, cy: i32, label: &str, color: Rgb) {
+        let phase = (self.t0.elapsed().as_millis() / 33) as i32;
+        let dots = ".".repeat(((phase / 12) % 4) as usize);
+        let msg = format!("{}{}", label, dots);
+
+        // Card container + animated progress slider inspired by apk-installer
+        let box_w = (ui.measure(label, 24) + ui.px(120)).clamp(ui.px(380), ui.w() - ui.px(80));
+        let box_h = ui.px(110);
+        let bx = cx - box_w / 2;
+        let by = cy - box_h / 2;
+
+        look::round(ui, bx, by, box_w, box_h, ui.px(14), COLOR_SURFACE, 0.95);
+        look::outline(ui, bx, by, box_w, box_h, ui.px(14), ui.px(1), color, 0.7);
+
+        ui.text_center(cx, by + ui.px(24), &msg, 24, COLOR_TEXT);
+
+        let bar_w = box_w - ui.px(64);
+        let bar_h = ui.px(10);
+        let bar_x = cx - bar_w / 2;
+        let bar_y = by + ui.px(68);
+        look::round(ui, bar_x, bar_y, bar_w, bar_h, ui.px(5), COLOR_RAISED, 1.0);
+
+        let seg_w = (bar_w / 3).max(ui.px(48));
+        let travel = (bar_w - seg_w).max(1);
+        let t = ((phase % 60) as f32 / 30.0 - 1.0).abs(); // 0..1..0 ping-pong
+        let seg_x = bar_x + ((travel as f32) * t).round() as i32;
+        look::round(ui, seg_x, bar_y, seg_w, bar_h, ui.px(5), color, 1.0);
+        look::glow_round(ui, seg_x, bar_y, seg_w, bar_h, ui.px(5), color, 0.75);
     }
 }
 
