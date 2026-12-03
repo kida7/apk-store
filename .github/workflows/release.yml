@@ -1,0 +1,56 @@
+# Builds the TrimUI package and publishes it as a GitHub Release when a tag vX.Y.Z is pushed
+# (the tag must equal the version in Cargo.toml). Run by hand (workflow_dispatch) it only builds and keeps the zip as an artifact.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-unknown-linux-musl
+          rustc --version; cargo --version
+      - name: Version
+        id: ver
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$v" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version $v" >&2; exit 1
+          fi
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          make release
+          v=${{ steps.ver.outputs.version }}
+          cp out/apkvision-store.zip "out/apk-store-$v.zip"
+          (cd out && sha256sum "apk-store-$v.zip" > "apk-store-$v.zip.sha256" && cat "apk-store-$v.zip.sha256")
+          unzip -l "out/apk-store-$v.zip"
+          file out/stage/Apps/ApkVisionStore/apkvision-store | grep -q 'ARM aarch64' 
+      - name: Keep the package (manual run)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
+        with:
+          name: apk-store-${{ steps.ver.outputs.version }}
+          path: out/apk-store-*.zip*
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          gh release create "${GITHUB_REF_NAME}" "out/apk-store-$v.zip" "out/apk-store-$v.zip.sha256" \
+            --title "APK Store $v" --generate-notes
