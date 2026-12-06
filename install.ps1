@@ -1,11 +1,10 @@
 # APK Store installer for a TrimUI SD card on Windows. PowerShell 5.1 or later.
-#   repo private (now): gh api repos/kida7/apk-store/contents/install.ps1 -H 'Accept: application/vnd.github.raw' | iex
-#   repo public:        irm https://raw.githubusercontent.com/kida7/apk-store/master/install.ps1 | iex
-#   a given card:       $env:KEELSON_CARD='E:\'; ... | iex
+#   irm https://raw.githubusercontent.com/kida7/apk-store/master/install.ps1 | iex
+#   a given card: $env:KEELSON_CARD='E:\'; ... | iex
 # Takes the latest GitHub Release of kida7/apk-store (apk-store-<v>.zip + .sha256), checks the SHA-256, unzips into a temporary
 # folder ON THE CARD, then moves the app's files into Apps\ApkVisionStore. Only the files of the zip are replaced: nothing is
-# deleted, the app's settings and downloads are kept. While the repo is private a GitHub token is needed: $env:GH_TOKEN (or
-# GITHUB_TOKEN), else the one of a signed-in gh. The token only goes to GitHub, never printed.
+# deleted, the app's settings and downloads are kept. Optional: a GitHub token ($env:GH_TOKEN / GITHUB_TOKEN, else a signed-in
+# gh) lifts GitHub's anonymous rate limit; it only goes to GitHub and is never printed.
 & {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -54,7 +53,7 @@ catch { Fail "không ghi được vào thẻ $card (thẻ khoá ghi?)" "cannot w
 try {
     try { $rel = Invoke-RestMethod -Uri "$api/releases/latest" -Headers (Hdr 'application/vnd.github+json') -UseBasicParsing -TimeoutSec 60 }
     catch {
-        if (-not $token) { Fail "không đọc được bản phát hành. Repo đang private: cần `$env:GH_TOKEN, hoặc 'gh auth login' rồi chạy lại" "cannot read the release. The repo is private: set `$env:GH_TOKEN, or run 'gh auth login' and try again" }
+        if (-not $token) { Fail 'không lấy được thông tin bản mới từ GitHub (mất mạng, hoặc GitHub tạm giới hạn lượt truy cập: thử lại sau ít phút)' 'cannot get the latest release from GitHub (no network, or GitHub is rate-limiting: try again in a few minutes)' }
         Fail 'không đọc được bản phát hành (token không có quyền đọc kida7/apk-store, hoặc mất mạng)' 'cannot read the release (the token cannot read kida7/apk-store, or no network)'
     }
     $tag = "$($rel.tag_name)"

@@ -76,7 +76,7 @@ run "$P_CURL" "$B/private/repos/kida7/apk-store" good-token "$C"; rc=$?
 C=$(card sum); b=$(tree "$C"); run "$P_CURL" "$B/badsum/repos/kida7/apk-store" good-token "$C"; rc=$?
 [ $rc != 0 ] && [ "$b" = "$(tree "$C")" ] && noleft "$C" && grep -q 'SHA-256 mismatch' "$T/out" && ok "wrong SHA-256: stopped, card unchanged, temp removed" || bad "badsum rc=$rc $(cat "$T/out")"
 C=$(card notok); b=$(tree "$C"); run "$P_CURL" "$B/private/repos/kida7/apk-store" "" "$C"; rc=$?
-[ $rc != 0 ] && [ "$b" = "$(tree "$C")" ] && grep -q "The repo is private: set GH_TOKEN, or run 'gh auth login'" "$T/out" && ok "private repo, no token, no gh: a clear message, card unchanged" || bad "no token rc=$rc $(cat "$T/out")"
+[ $rc != 0 ] && [ "$b" = "$(tree "$C")" ] && grep -q "cannot get the latest release from GitHub" "$T/out" && ok "no token, API refuses: a clear message, card unchanged" || bad "no token rc=$rc $(cat "$T/out")"
 C=$(card badtok); run "$P_CURL" "$B/private/repos/kida7/apk-store" wrong-token "$C"; rc=$?
 [ $rc != 0 ] && grep -q 'the token cannot read kida7/apk-store' "$T/out" && ok "a token without access: a clear message" || bad "bad token rc=$rc $(cat "$T/out")"
 C=$(card pub); run "$P_WGET" "$B/public/repos/kida7/apk-store" "" "$C"; rc=$?
@@ -98,7 +98,7 @@ if [ -n "$PW" ]; then
     C=$(card pssum); b=$(tree "$C"); psrun "$B/badsum/repos/kida7/apk-store" good-token "$C"
     [ "$b" = "$(tree "$C")" ] && grep -q 'SHA-256 mismatch' "$T/out" && ok "install.ps1: wrong SHA-256: card unchanged" || bad "ps1 badsum $(cat "$T/out")"
     C=$(card psnotok); psrun "$B/private/repos/kida7/apk-store" "" "$C"
-    grep -q 'The repo is private' "$T/out" && ok "install.ps1: no token: a clear message" || bad "ps1 no token $(cat "$T/out")"
+    grep -q 'cannot get the latest release from GitHub' "$T/out" && ok "install.ps1: no token: a clear message" || bad "ps1 no token $(cat "$T/out")"
 fi
 [ $fails = 0 ] && echo "INSTALL-TEST PASS" || echo "INSTALL-TEST $fails FAILED"
 exit $((fails > 0))

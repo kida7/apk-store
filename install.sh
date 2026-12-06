@@ -1,12 +1,11 @@
 #!/bin/sh
 # APK Store installer for a TrimUI SD card. POSIX sh: runs under the stock firmware's busybox ash, on a Mac or on Linux.
-#   repo private (now): gh api repos/kida7/apk-store/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
-#   repo public:        curl -fsSL https://raw.githubusercontent.com/kida7/apk-store/master/install.sh | sh
-#   a given card:       ... | sh -s -- /path/to/card
+#   curl -fsSL https://raw.githubusercontent.com/kida7/apk-store/master/install.sh | sh
+#   a given card: ... | sh -s -- /path/to/card
 # Takes the latest GitHub Release of kida7/apk-store (apk-store-<v>.zip + apk-store-<v>.zip.sha256), checks the SHA-256,
 # unzips into a temporary folder ON THE CARD, then moves the app's files into Apps/ApkVisionStore. Only the files of the zip
-# are replaced: nothing is deleted, the app's settings and downloads are kept. While the repo is private a GitHub token is
-# needed: GH_TOKEN (or GITHUB_TOKEN), else the one of a signed-in `gh`. The token only goes to GitHub, never printed.
+# are replaced: nothing is deleted, the app's settings and downloads are kept. Optional: a GitHub token (GH_TOKEN / GITHUB_TOKEN,
+# else a signed-in `gh`) lifts GitHub's anonymous rate limit; it only goes to GitHub and is never printed.
 set -u
 
 REPO_API=${APKS_API:-https://api.github.com/repos/kida7/apk-store}
@@ -35,10 +34,10 @@ if have unzip; then UNZIP=unzip; elif have busybox && busybox --list 2>/dev/null
 else die "cần unzip để giải nén" "unzip is needed to extract the zip"; fi
 for t in mkdir mv rm sed grep find tr cut head sort; do have $t || die "thiếu lệnh $t" "the command $t is missing"; done
 
-# --- the GitHub token (private repo): never on a command line, never printed
+# --- an optional GitHub token: never on a command line, never printed
 TOKEN=${GH_TOKEN:-${GITHUB_TOKEN:-}}
 if [ -z "$TOKEN" ] && have gh; then TOKEN=$(GH_HOST=github.com gh auth token 2>/dev/null || true); fi
-[ -n "$TOKEN" ] && [ $DL != curl ] && die "repo private cần curl (wget không gửi token an toàn qua chuyển hướng)" "a private repo needs curl (wget cannot send the token safely across the redirect)"
+[ -n "$TOKEN" ] && [ $DL != curl ] && TOKEN=   # wget cannot keep the token off the storage host's redirect: go without it
 
 # --- the card
 pick_card() {   # the folders that look like a TrimUI card (an Apps/ folder at their top)
@@ -95,8 +94,8 @@ get() {
 }
 if ! get "$REPO_API/releases/latest" "$TMPD/rel.json"; then
     if [ -z "$TOKEN" ]; then
-        die "không đọc được bản phát hành. Repo đang private: cần GH_TOKEN, hoặc 'gh auth login' rồi chạy lại" \
-            "cannot read the release. The repo is private: set GH_TOKEN, or run 'gh auth login' and try again"
+        die "không lấy được thông tin bản mới từ GitHub (mất mạng, hoặc GitHub tạm giới hạn lượt truy cập: thử lại sau ít phút)" \
+            "cannot get the latest release from GitHub (no network, or GitHub is rate-limiting: try again in a few minutes)"
     fi
     die "không đọc được bản phát hành (token không có quyền đọc kida7/apk-store, hoặc mất mạng)" \
         "cannot read the release (the token cannot read kida7/apk-store, or no network)"
