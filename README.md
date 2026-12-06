@@ -45,7 +45,7 @@ Muốn lên bản mới, bạn chạy lại đúng lệnh ở bước 3. Các ga
   - Mac / Linux: `… | sh -s -- /Volumes/TÊN_THẺ`
   - Windows: chạy `$env:KEELSON_CARD='E:\'` trước, rồi mới chạy lệnh cài.
 - **Thấy nhiều thẻ**: lệnh sẽ liệt kê các thẻ tìm được. Bạn gõ số của thẻ muốn cài rồi bấm Enter.
-- **Lỗi mạng hoặc "GitHub tạm giới hạn"**: kiểm tra Internet, đợi vài phút rồi chạy lại. Nếu chưa cài xong thì thẻ không bị thay đổi gì.
+- **"không kết nối được GitHub"** hoặc tải thất bại: kiểm tra Internet rồi chạy lại lệnh. Nếu chưa cài xong thì thẻ không bị thay đổi gì.
 - **"không ghi được vào thẻ"**: thẻ đang bị khoá ghi (gạt khoá nhỏ ở cạnh thẻ hoặc adapter) hoặc thẻ đã đầy.
 
 ## English
@@ -91,7 +91,7 @@ To get a new version, run the same command from step 3 again. Your downloaded ga
   - Mac / Linux: `… | sh -s -- /Volumes/CARD_NAME`
   - Windows: run `$env:KEELSON_CARD='E:\'` first, then run the install command.
 - **Several cards found**: the command lists the cards it found. Type the number of the card you want and press Enter.
-- **Network error or "GitHub is rate-limiting"**: check your Internet connection, wait a few minutes and run the command again. If the install did not finish, nothing on the card was changed.
+- **"cannot reach GitHub"** or a failed download: check your Internet connection and run the command again. If the install did not finish, nothing on the card was changed.
 - **"cannot write to the card"**: the card is write-protected (check the small lock switch on the card or its adapter), or the card is full.
 
 ## Dành cho người phát triển / For developers

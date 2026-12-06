@@ -18,10 +18,11 @@ import http.server, json, os, sys
 T, P = sys.argv[1], int(sys.argv[2]); B = 'http://127.0.0.1:%d' % P
 GOOD = 'Bearer good-token'
 NAMES = {'11': 'apk-store-1.0.1.zip', '12': 'apk-store-1.0.1.zip.sha256'}
+def kind_of(base): return base[len(B) + 1:].split('/')[0]
 def rel(base):
     return {'url': base + '/releases/1', 'tag_name': 'v1.0.1', 'body': 'notes, with commas', 'assets': [
         {'url': base + '/releases/assets/%s' % i, 'id': int(i), 'name': n, 'uploader': {'url': B + '/users/bot'},
-         'browser_download_url': B + '/web/download/v1.0.1/' + n} for i, n in NAMES.items()]}
+         'browser_download_url': B + '/web/' + kind_of(base) + '/releases/download/v1.0.1/' + n} for i, n in NAMES.items()]}
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(s, *a): pass
     def send(s, code, body=b'', ctype='application/json', loc=None):
@@ -41,11 +42,15 @@ class H(http.server.BaseHTTPRequestHandler):
                     # another host name, as GitHub's storage host is: curl must not carry the token there
                     if n: return s.send(302, loc='http://localhost:%d/storage/%s/%s?sig=x' % (P, kind, n))
                 return s.send(404)
-        if p.startswith('/storage/'):   # GitHub's storage host refuses a request that carries the token
+        if p.startswith('/web/') and p.split('/')[2] in ('public', 'badsum'):
+            kind = p.split('/')[2]; q = p[len('/web/' + kind):]
+            if q == '/releases/latest': return s.send(302, loc='/web/%s/releases/tag/v1.0.1' % kind)
+            if q == '/releases/tag/v1.0.1': return s.send(200, b'<a href="/kida7/apk-store/releases/tag/v1.0.1">v1.0.1</a>', 'text/html')
+            if q.startswith('/releases/download/v1.0.1/'): n = q.rsplit('/', 1)[1]
+            else: return s.send(404)
+        elif p.startswith('/storage/'):   # GitHub's storage host refuses a request that carries the token
             if auth: return s.send(400, b'only one auth mechanism allowed')
             kind, n = p.split('/')[2:4]
-        elif p.startswith('/web/download/'):
-            kind, n = 'public', p.rsplit('/', 1)[1]
         else:
             return s.send(404)
         data = open(os.path.join(T, 'files', n), 'rb').read()
@@ -62,7 +67,7 @@ P_NOUNZIP=$(bin nounzip unzip); ln -sf "$(command -v curl)" "$P_NOUNZIP/curl"; r
 card() { local c=$T/card-$1; mkdir -p "$c/Apps/Other"; echo keep > "$c/Apps/Other/x"; echo "$c"; }
 tree() { (cd "$1" && find . -type f -exec sha256sum {} + | sort); }
 SH_BIN="$BB sh"
-run() { local p=$1 api=$2 tok=$3; shift 3; env -i PATH="$p" APKS_API="$api" ${tok:+GH_TOKEN=$tok} $SH_BIN "$R/install.sh" "$@" </dev/null >"$T/out" 2>&1; }
+run() { local p=$1 api=$2 tok=$3; shift 3; env -i PATH="$p" APKS_API="$api" APKS_WEB="${WEB:-$B/web/public}" ${tok:+GH_TOKEN=$tok} $SH_BIN "$R/install.sh" "$@" </dev/null >"$T/out" 2>&1; }
 same() { local z=$T/unz; rm -rf "$z"; mkdir -p "$z"; (cd "$z" && unzip -q "$T/files/apk-store-1.0.1.zip"); diff <(tree "$z/Apps/ApkVisionStore") <(tree "$1/Apps/ApkVisionStore") >/dev/null; }
 noleft() { ! ls -a "$1" | grep -q '^\.apkstore-install'; }
 
@@ -75,12 +80,16 @@ run "$P_CURL" "$B/private/repos/kida7/apk-store" good-token "$C"; rc=$?
     && ok "upgrade: package files replaced, the app's own settings and other apps kept" || bad "upgrade rc=$rc $(cat "$T/out")"
 C=$(card sum); b=$(tree "$C"); run "$P_CURL" "$B/badsum/repos/kida7/apk-store" good-token "$C"; rc=$?
 [ $rc != 0 ] && [ "$b" = "$(tree "$C")" ] && noleft "$C" && grep -q 'SHA-256 mismatch' "$T/out" && ok "wrong SHA-256: stopped, card unchanged, temp removed" || bad "badsum rc=$rc $(cat "$T/out")"
-C=$(card notok); b=$(tree "$C"); run "$P_CURL" "$B/private/repos/kida7/apk-store" "" "$C"; rc=$?
-[ $rc != 0 ] && [ "$b" = "$(tree "$C")" ] && grep -q "cannot get the latest release from GitHub" "$T/out" && ok "no token, API refuses: a clear message, card unchanged" || bad "no token rc=$rc $(cat "$T/out")"
+C=$(card notok); run "$P_CURL" "$B/private/repos/kida7/apk-store" "" "$C"; rc=$?
+[ $rc = 0 ] && same "$C" && ok "no token, curl: installed from the github.com release page (tag from the redirect, no API call)" || bad "no token rc=$rc $(cat "$T/out")"
+C=$(card websum); b=$(tree "$C"); WEB=$B/web/badsum run "$P_CURL" "" "" "$C"; rc=$?
+[ $rc != 0 ] && [ "$b" = "$(tree "$C")" ] && noleft "$C" && grep -q 'SHA-256 mismatch' "$T/out" && ok "no token, wrong SHA-256: stopped, card unchanged" || bad "web badsum rc=$rc $(cat "$T/out")"
+C=$(card down); b=$(tree "$C"); WEB=$B/web/nowhere run "$P_CURL" "" "" "$C"; rc=$?
+[ $rc != 0 ] && [ "$b" = "$(tree "$C")" ] && grep -q 'cannot reach GitHub' "$T/out" && ok "GitHub unreachable: a clear message, card unchanged" || bad "unreachable rc=$rc $(cat "$T/out")"
 C=$(card badtok); run "$P_CURL" "$B/private/repos/kida7/apk-store" wrong-token "$C"; rc=$?
 [ $rc != 0 ] && grep -q 'the token cannot read kida7/apk-store' "$T/out" && ok "a token without access: a clear message" || bad "bad token rc=$rc $(cat "$T/out")"
 C=$(card pub); run "$P_WGET" "$B/public/repos/kida7/apk-store" "" "$C"; rc=$?
-[ $rc = 0 ] && same "$C" && ok "public repo, no token, busybox wget: installed from browser_download_url" || bad "public rc=$rc $(cat "$T/out")"
+[ $rc = 0 ] && same "$C" && ok "no token, busybox wget: installed (tag read from the release page)" || bad "public rc=$rc $(cat "$T/out")"
 C=$(card ro); chmod a-w "$C"; run "$P_CURL" "$B/private/repos/kida7/apk-store" good-token "$C"; rc=$?; chmod u+w "$C"
 [ $rc != 0 ] && grep -q 'cannot write to the card' "$T/out" && ok "read-only card: a clear message" || bad "ro rc=$rc $(cat "$T/out")"
 # this busybox may be a "standalone shell" (its applets win over PATH): the missing-tool case runs under dash
@@ -91,14 +100,16 @@ run "$P_CURL" "$B/private/repos/kida7/apk-store" good-token "$T/files"; grep -q 
 if [ -n "$PW" ]; then
     n=$("$PW" -NoProfile -Command "\$t=\$null;\$e=\$null;[void][System.Management.Automation.Language.Parser]::ParseFile('$R/install.ps1',[ref]\$t,[ref]\$e);\$e.Count")
     [ "$n" = 0 ] && ok "install.ps1: parse 0 errors" || bad "install.ps1 parse errors: $n"
-    psrun() { env -i PATH=/usr/bin:/bin HOME="$T" APKS_API="$1" ${2:+GH_TOKEN=$2} KEELSON_CARD="$3" "$PW" -NoProfile -NoLogo -Command "Get-Content -Raw '$R/install.ps1' | Invoke-Expression" >"$T/out" 2>&1; }
+    psrun() { env -i PATH=/usr/bin:/bin HOME="$T" APKS_API="$1" APKS_WEB="${WEB:-$B/web/public}" ${2:+GH_TOKEN=$2} KEELSON_CARD="$3" "$PW" -NoProfile -NoLogo -Command "Get-Content -Raw '$R/install.ps1' | Invoke-Expression" >"$T/out" 2>&1; }
     C=$(card ps); mkdir -p "$C/Apps/ApkVisionStore"; echo mine > "$C/Apps/ApkVisionStore/settings.json"; psrun "$B/private/repos/kida7/apk-store" good-token "$C"; rc=$?
     [ $rc = 0 ] && same "$C" 2>/dev/null; [ "$(cat "$C/Apps/ApkVisionStore/VERSION" 2>/dev/null)" = 1.0.1 ] && [ "$(cat "$C/Apps/ApkVisionStore/settings.json")" = mine ] && ! grep -q good-token "$T/out" \
         && ok "install.ps1: private repo + token: installed, own settings kept, token not printed" || bad "ps1 private rc=$rc $(cat "$T/out")"
     C=$(card pssum); b=$(tree "$C"); psrun "$B/badsum/repos/kida7/apk-store" good-token "$C"
     [ "$b" = "$(tree "$C")" ] && grep -q 'SHA-256 mismatch' "$T/out" && ok "install.ps1: wrong SHA-256: card unchanged" || bad "ps1 badsum $(cat "$T/out")"
-    C=$(card psnotok); psrun "$B/private/repos/kida7/apk-store" "" "$C"
-    grep -q 'cannot get the latest release from GitHub' "$T/out" && ok "install.ps1: no token: a clear message" || bad "ps1 no token $(cat "$T/out")"
+    C=$(card psnotok); psrun "" "" "$C"
+    same "$C" && ok "install.ps1: no token: installed from the github.com release page" || bad "ps1 no token $(cat "$T/out")"
+    C=$(card psdown); WEB=$B/web/nowhere psrun "" "" "$C"
+    grep -q 'cannot reach GitHub' "$T/out" && ok "install.ps1: GitHub unreachable: a clear message" || bad "ps1 unreachable $(cat "$T/out")"
 fi
 [ $fails = 0 ] && echo "INSTALL-TEST PASS" || echo "INSTALL-TEST $fails FAILED"
 exit $((fails > 0))

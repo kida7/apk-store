@@ -8,7 +8,8 @@
 # else a signed-in `gh`) lifts GitHub's anonymous rate limit; it only goes to GitHub and is never printed.
 set -u
 
-REPO_API=${APKS_API:-https://api.github.com/repos/kida7/apk-store}
+REPO_API=${APKS_API:-https://api.github.com/repos/kida7/apk-store}   # with a token only
+REPO_WEB=${APKS_WEB:-https://github.com/kida7/apk-store}             # without a token: no API call, so no API rate limit
 DIR=ApkVisionStore; NAME="APK Store"
 
 say() { printf '%s\n' "$1" "  $2" >&2; }                       # say "<tiếng Việt>" "<English>"
@@ -83,37 +84,41 @@ get() {
     if [ $DL = curl ]; then
         CA=; for c in "$CARD/Apps/$DIR/cacert.pem" "$CARD/Apps/KeelsonStore/cacert.pem"; do [ -f "$c" ] && { CA=$c; break; }; done
         if [ -n "$CA" ]; then
-            cfg "${3:-}" | curl -fsL --retry 1 --connect-timeout 20 -K - -o "$2" "$1" 2>/dev/null && return 0
-            cfg "${3:-}" | curl -fsSL --retry 1 --connect-timeout 20 --cacert "$CA" -K - -o "$2" "$1"
+            cfg "${3:-}" | curl -fsL --retry 1 --connect-timeout 20 -K - -w '%{url_effective}' -o "$2" "$1" >"$2.url" 2>/dev/null && return 0
+            cfg "${3:-}" | curl -fsSL --retry 1 --connect-timeout 20 --cacert "$CA" -K - -w '%{url_effective}' -o "$2" "$1" >"$2.url"
         else
-            cfg "${3:-}" | curl -fsSL --retry 1 --connect-timeout 20 -K - -o "$2" "$1"
+            cfg "${3:-}" | curl -fsSL --retry 1 --connect-timeout 20 -K - -w '%{url_effective}' -o "$2" "$1" >"$2.url"
         fi
     else
         wget -q -O "$2" "$1"   # public repo only; no -T: busybox 1.30 crashes on it
     fi
 }
-if ! get "$REPO_API/releases/latest" "$TMPD/rel.json"; then
-    if [ -z "$TOKEN" ]; then
-        die "không lấy được thông tin bản mới từ GitHub (mất mạng, hoặc GitHub tạm giới hạn lượt truy cập: thử lại sau ít phút)" \
-            "cannot get the latest release from GitHub (no network, or GitHub is rate-limiting: try again in a few minutes)"
+if [ -z "$TOKEN" ]; then
+    # the page releases/latest redirects to releases/tag/<tag>: curl reports where it landed, else the page names the tag
+    get "$REPO_WEB/releases/latest" "$TMPD/page.html" text/html || die "không kết nối được GitHub: kiểm tra mạng rồi chạy lại" "cannot reach GitHub: check the network and run again"
+    TAG=$(sed -n 's#^.*/releases/tag/\(v[0-9][0-9A-Za-z._-]*\)$#\1#p' "$TMPD/page.html.url" 2>/dev/null)
+    [ -n "$TAG" ] || TAG=$(grep -o 'releases/tag/v[0-9][0-9A-Za-z._-]*' "$TMPD/page.html" | head -n 1 | cut -d/ -f3)
+    [ -n "$TAG" ] || die "không tìm thấy bản phát hành mới nhất trên GitHub" "cannot find the latest release on GitHub"
+    ZIP=apk-store-${TAG#v}.zip; ZURL=$REPO_WEB/releases/download/$TAG/$ZIP; SURL=$ZURL.sha256
+else
+    if ! get "$REPO_API/releases/latest" "$TMPD/rel.json"; then
+        die "không đọc được bản phát hành (token không có quyền đọc kida7/apk-store, hoặc mất mạng)" \
+            "cannot read the release (the token cannot read kida7/apk-store, or no network)"
     fi
-    die "không đọc được bản phát hành (token không có quyền đọc kida7/apk-store, hoặc mất mạng)" \
-        "cannot read the release (the token cannot read kida7/apk-store, or no network)"
+    # the release JSON (compact or indented), one field per line: tag, then each asset's API url and its browser_download_url, in order
+    tr ',{}[' '\n\n\n\n' < "$TMPD/rel.json" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^\("[a-z_]*"\)[[:space:]]*:[[:space:]]*/\1:/' > "$TMPD/rel.txt"
+    TAG=$(sed -n 's/^"tag_name":"\([^"]*\)"$/\1/p' "$TMPD/rel.txt" | head -n 1)
+    grep '^"url":"[^"]*/releases/assets/[0-9]*"$' "$TMPD/rel.txt" | sed 's/^"url":"\(.*\)"$/\1/' > "$TMPD/api.lst"
+    grep '^"browser_download_url":"' "$TMPD/rel.txt" | sed 's/^"browser_download_url":"\(.*\)"$/\1/' > "$TMPD/web.lst"
+    [ "$(grep -c . "$TMPD/api.lst")" = "$(grep -c . "$TMPD/web.lst")" ] || die "không hiểu danh sách tệp của bản phát hành" "cannot read the release's file list"
+    i=$(grep -n '/apk-store-[0-9A-Za-z._-]*\.zip$' "$TMPD/web.lst" | head -n 1 | cut -d: -f1)
+    [ -n "$i" ] || die "bản phát hành $TAG không có tệp apk-store-*.zip" "release $TAG has no apk-store-*.zip"
+    ZWEB=$(sed -n "${i}p" "$TMPD/web.lst"); ZAPI=$(sed -n "${i}p" "$TMPD/api.lst"); ZIP=${ZWEB##*/}
+    j=$(grep -n "/$ZIP\.sha256\$" "$TMPD/web.lst" | head -n 1 | cut -d: -f1)
+    [ -n "$j" ] || die "bản phát hành $TAG không có tệp $ZIP.sha256" "release $TAG has no $ZIP.sha256"
+    SWEB=$(sed -n "${j}p" "$TMPD/web.lst"); SAPI=$(sed -n "${j}p" "$TMPD/api.lst")
+    ZURL=$ZAPI; SURL=$SAPI
 fi
-# the release JSON (compact or indented), one field per line: tag, then each asset's API url and its browser_download_url, in order
-tr ',{}[' '\n\n\n\n' < "$TMPD/rel.json" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^\("[a-z_]*"\)[[:space:]]*:[[:space:]]*/\1:/' > "$TMPD/rel.txt"
-TAG=$(sed -n 's/^"tag_name":"\([^"]*\)"$/\1/p' "$TMPD/rel.txt" | head -n 1)
-grep '^"url":"[^"]*/releases/assets/[0-9]*"$' "$TMPD/rel.txt" | sed 's/^"url":"\(.*\)"$/\1/' > "$TMPD/api.lst"
-grep '^"browser_download_url":"' "$TMPD/rel.txt" | sed 's/^"browser_download_url":"\(.*\)"$/\1/' > "$TMPD/web.lst"
-[ "$(grep -c . "$TMPD/api.lst")" = "$(grep -c . "$TMPD/web.lst")" ] || die "không hiểu danh sách tệp của bản phát hành" "cannot read the release's file list"
-i=$(grep -n '/apk-store-[0-9A-Za-z._-]*\.zip$' "$TMPD/web.lst" | head -n 1 | cut -d: -f1)
-[ -n "$i" ] || die "bản phát hành $TAG không có tệp apk-store-*.zip" "release $TAG has no apk-store-*.zip"
-ZWEB=$(sed -n "${i}p" "$TMPD/web.lst"); ZAPI=$(sed -n "${i}p" "$TMPD/api.lst"); ZIP=${ZWEB##*/}
-j=$(grep -n "/$ZIP\.sha256\$" "$TMPD/web.lst" | head -n 1 | cut -d: -f1)
-[ -n "$j" ] || die "bản phát hành $TAG không có tệp $ZIP.sha256" "release $TAG has no $ZIP.sha256"
-SWEB=$(sed -n "${j}p" "$TMPD/web.lst"); SAPI=$(sed -n "${j}p" "$TMPD/api.lst")
-if [ -n "$TOKEN" ]; then ZURL=$ZAPI; SURL=$SAPI; else ZURL=$ZWEB; SURL=$SWEB; fi
-
 say "Tải $NAME $TAG ($ZIP) ..." "Downloading $NAME $TAG ($ZIP) ..."
 get "$SURL" "$TMPD/sum" application/octet-stream || die "không tải được $ZIP.sha256" "cannot download $ZIP.sha256"
 SUM=$(cut -d' ' -f1 < "$TMPD/sum" | head -n 1 | tr 'A-F' 'a-f')

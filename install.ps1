@@ -13,7 +13,8 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::S
 function Say($vi, $en) { Write-Host $vi; Write-Host "  $en" }
 function Fail($vi, $en) { Write-Host "LỖI: $vi" -ForegroundColor Red; Write-Host "  ERROR: $en" -ForegroundColor Red; throw 'install stopped' }
 
-$api = if ($env:APKS_API) { $env:APKS_API } else { 'https://api.github.com/repos/kida7/apk-store' }
+$api = if ($env:APKS_API) { $env:APKS_API } else { 'https://api.github.com/repos/kida7/apk-store' }   # with a token only
+$web = if ($env:APKS_WEB) { $env:APKS_WEB } else { 'https://github.com/kida7/apk-store' }             # without a token: no API rate limit
 $dir = 'ApkVisionStore'; $name = 'APK Store'
 $token = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $null }
 if (-not $token -and (Get-Command gh -ErrorAction SilentlyContinue)) {
@@ -51,22 +52,34 @@ $tmp = Join-Path $card (".apkstore-install." + [guid]::NewGuid().ToString('N').S
 try { New-Item -ItemType Directory -Path $tmp | Out-Null }
 catch { Fail "không ghi được vào thẻ $card (thẻ khoá ghi?)" "cannot write to the card $card (write-protected?)" }
 try {
-    try { $rel = Invoke-RestMethod -Uri "$api/releases/latest" -Headers (Hdr 'application/vnd.github+json') -UseBasicParsing -TimeoutSec 60 }
-    catch {
-        if (-not $token) { Fail 'không lấy được thông tin bản mới từ GitHub (mất mạng, hoặc GitHub tạm giới hạn lượt truy cập: thử lại sau ít phút)' 'cannot get the latest release from GitHub (no network, or GitHub is rate-limiting: try again in a few minutes)' }
-        Fail 'không đọc được bản phát hành (token không có quyền đọc kida7/apk-store, hoặc mất mạng)' 'cannot read the release (the token cannot read kida7/apk-store, or no network)'
+    if (-not $token) {
+        # the page releases/latest redirects to releases/tag/<tag>: where it landed, else the page names the tag
+        try { $r = Invoke-WebRequest -Uri "$web/releases/latest" -UseBasicParsing -TimeoutSec 60 }
+        catch { Fail 'không kết nối được GitHub: kiểm tra mạng rồi chạy lại' 'cannot reach GitHub: check the network and run again' }
+        $landed = if ($r.BaseResponse.ResponseUri) { "$($r.BaseResponse.ResponseUri)" } elseif ($r.BaseResponse.RequestMessage) { "$($r.BaseResponse.RequestMessage.RequestUri)" } else { '' }
+        $tag = $null
+        if ($landed -match '/releases/tag/(v[0-9][0-9A-Za-z._-]*)$') { $tag = $Matches[1] }
+        elseif ("$($r.Content)" -match 'releases/tag/(v[0-9][0-9A-Za-z._-]*)') { $tag = $Matches[1] }
+        if (-not $tag) { Fail 'không tìm thấy bản phát hành mới nhất trên GitHub' 'cannot find the latest release on GitHub' }
+        $zipName = 'apk-store-' + $tag.Substring(1) + '.zip'
+        $zipU = "$web/releases/download/$tag/$zipName"; $sumU = "$zipU.sha256"
+    } else {
+        try { $rel = Invoke-RestMethod -Uri "$api/releases/latest" -Headers (Hdr 'application/vnd.github+json') -UseBasicParsing -TimeoutSec 60 }
+        catch {
+            Fail 'không đọc được bản phát hành (token không có quyền đọc kida7/apk-store, hoặc mất mạng)' 'cannot read the release (the token cannot read kida7/apk-store, or no network)'
+        }
+        $tag = "$($rel.tag_name)"
+        $zipA = @($rel.assets | Where-Object { $_.name -match '^apk-store-[0-9A-Za-z._-]+\.zip$' })[0]
+        if (-not $zipA) { Fail "bản phát hành $tag không có tệp apk-store-*.zip" "release $tag has no apk-store-*.zip" }
+        $zipName = $zipA.name
+        $sumA = @($rel.assets | Where-Object { $_.name -eq ($zipA.name + '.sha256') })[0]
+        if (-not $sumA) { Fail "bản phát hành $tag không có tệp $zipName.sha256" "release $tag has no $zipName.sha256" }
+        $zipU = $zipA.url; $sumU = $sumA.url
     }
-    $tag = "$($rel.tag_name)"
-    $zipA = @($rel.assets | Where-Object { $_.name -match '^apk-store-[0-9A-Za-z._-]+\.zip$' })[0]
-    if (-not $zipA) { Fail "bản phát hành $tag không có tệp apk-store-*.zip" "release $tag has no apk-store-*.zip" }
-    $sumA = @($rel.assets | Where-Object { $_.name -eq ($zipA.name + '.sha256') })[0]
-    if (-not $sumA) { Fail "bản phát hành $tag không có tệp $($zipA.name).sha256" "release $tag has no $($zipA.name).sha256" }
-    $zipU = if ($token) { $zipA.url } else { $zipA.browser_download_url }
-    $sumU = if ($token) { $sumA.url } else { $sumA.browser_download_url }
-    Say "Tải $name $tag ($($zipA.name)) ..." "Downloading $name $tag ($($zipA.name)) ..."
+    Say "Tải $name $tag ($zipName) ..." "Downloading $name $tag ($zipName) ..."
     $sumF = Join-Path $tmp 'sum'; $zip = Join-Path $tmp 'pkg.zip'
     try { Invoke-WebRequest -Uri $sumU -OutFile $sumF -Headers (Hdr 'application/octet-stream') -UseBasicParsing -TimeoutSec 60 }
-    catch { Fail "không tải được $($zipA.name).sha256" "cannot download $($zipA.name).sha256" }
+    catch { Fail "không tải được $zipName.sha256" "cannot download $zipName.sha256" }
     $sum = ((Get-Content -LiteralPath $sumF -Raw) -split '\s+')[0].ToLower()
     if ($sum -notmatch '^[0-9a-f]{64}$') { Fail "tệp .sha256 không có mã SHA-256 hợp lệ" "the .sha256 file holds no valid SHA-256" }
     try { Invoke-WebRequest -Uri $zipU -OutFile $zip -Headers (Hdr 'application/octet-stream') -UseBasicParsing -TimeoutSec 600 }
